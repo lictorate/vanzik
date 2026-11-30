@@ -113,7 +113,7 @@ separate concern (see § 3.2) — the proxy adds it on the
 
 `User-Agent` is rewritten to start with `vanzik-llm-proxy/<version>`,
 followed by the client's original User-Agent when it sent one
-(`vanzik-llm-proxy/2.0.0 openai-python/1.x`), so server-side logs at
+(`vanzik-llm-proxy/2.1.0 openai-python/1.x`), so server-side logs at
 OpenAI/Anthropic can identify proxied traffic. Spec-compliant: `User-Agent` is mutable per RFC 7231.
 
 The `Host` header is rewritten to the upstream's authority. Cookie
