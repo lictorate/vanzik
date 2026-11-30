@@ -22,6 +22,8 @@
 #   docs/API.md                                — "version": "X.Y.Z" (/health response example)
 #   docs/MCP_GATEWAY.md                        — "version": "X.Y.Z" (MCP serverInfo example)
 #   docs/PROXY_ARCHITECTURE.md                 — "version": "X.Y.Z" (/health response example)
+#                                                and `vanzik-mcp-gateway X.Y.Z (` (version example)
+#   docs/LLM_API_PROXY.md                      — `vanzik-llm-proxy/X.Y.Z openai-python` (User-Agent example)
 #   docs/DEPLOYMENT.md                         — Compose/Kubernetes example image tags
 #   docs/CLI.md                                — `vanzik version` example output
 #
@@ -81,6 +83,8 @@ REPLACEMENTS=(
   'docs/API.md|s/("version":\s*")[0-9]+\.[0-9]+\.[0-9]+(")/${1}'"$NEW"'${2}/'
   'docs/MCP_GATEWAY.md|s/("version":\s*")[0-9]+\.[0-9]+\.[0-9]+(")/${1}'"$NEW"'${2}/'
   'docs/PROXY_ARCHITECTURE.md|s/("version":\s*")[0-9]+\.[0-9]+\.[0-9]+(")/${1}'"$NEW"'${2}/'
+  'docs/PROXY_ARCHITECTURE.md|s/(vanzik-mcp-gateway )[0-9]+\.[0-9]+\.[0-9]+( \()/${1}'"$NEW"'${2}/'
+  'docs/LLM_API_PROXY.md|s/(vanzik-llm-proxy\/)[0-9]+\.[0-9]+\.[0-9]+( openai-python)/${1}'"$NEW"'${2}/'
   'docs/DEPLOYMENT.md|s/(image: (?:registry\.example\.com\/|ghcr\.io\/lictorate\/)?vanzik:)[0-9]+\.[0-9]+\.[0-9]+/${1}'"$NEW"'/'
   'docs/CLI.md|s/(^# vanzik )[0-9]+\.[0-9]+\.[0-9]+( \()/${1}'"$NEW"'${2}/'
 )
@@ -144,6 +148,7 @@ TRACKED=(
   docs/API.md
   docs/MCP_GATEWAY.md
   docs/PROXY_ARCHITECTURE.md
+  docs/LLM_API_PROXY.md
   docs/DEPLOYMENT.md
   docs/CLI.md
 )
@@ -198,6 +203,8 @@ check_canonical 'docs/SETUP.md'                             "\"version\":\"$OLD\
 check_canonical 'docs/API.md'                               "\"version\":\s*\"$OLD\""
 check_canonical 'docs/MCP_GATEWAY.md'                       "\"version\":\s*\"$OLD\""
 check_canonical 'docs/PROXY_ARCHITECTURE.md'                "\"version\":\s*\"$OLD\""
+check_canonical 'docs/PROXY_ARCHITECTURE.md'                "vanzik-mcp-gateway $OLD \\("
+check_canonical 'docs/LLM_API_PROXY.md'                     "vanzik-llm-proxy/$OLD openai-python"
 check_canonical 'docs/DEPLOYMENT.md'                        "image: (registry\.example\.com/|ghcr\.io/lictorate/)?vanzik:$OLD"
 check_canonical 'docs/CLI.md'                               "^# vanzik $OLD \\("
 

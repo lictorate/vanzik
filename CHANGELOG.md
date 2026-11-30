@@ -12,8 +12,8 @@ All notable changes to this project will be documented in this file.
 
 ### Security
 
-- **Compressed responses skipped the LLM API Proxy's gate (High).**
-  - **What got through:** the proxy forwarded the client's `Accept-Encoding`, and every stock OpenAI and Anthropic SDK asks for compression. Any 2xx response that came back encoded failed to parse, and its tool calls passed through ungated and unaudited. Whether first-party OpenAI or Anthropic responses are ever encoded this way has not been verified; if they are, this would be Critical.
+- **An encoded upstream body skipped the LLM API Proxy's gate (High).**
+  - **What got through:** the proxy forwarded the client's `Accept-Encoding`, and every stock OpenAI and Anthropic SDK asks for compression. Any 2xx body that came back encoded failed to parse, and its tool calls passed through ungated and unaudited. Whether first-party OpenAI or Anthropic responses are ever encoded this way has not been verified; if they are, this would be Critical.
   - **The fix:** the proxy no longer forwards `Accept-Encoding`. It asks the upstream for gzip only and decodes it itself, so the gate always reads plain bytes and clients get uncompressed responses. A gated 2xx response that still has a `Content-Encoding` is refused (`deny:llm_api_proxy:undecodable_content_encoding`). `--max-buffer-bytes` bounds the decoded size.
 - **Legacy `function_call` replies were never read (High).** A LangChain functions agent ran `rm -rf` through the proxy with an empty audit log. Replies to the `functions` API are now gated like `tool_calls`, streaming and non-streaming.
 - **The firewall and the client SDKs could read one OpenAI response differently (High).** Each of these is now refused:
@@ -31,7 +31,7 @@ All notable changes to this project will be documented in this file.
 - **The keyless control plane could be driven by a web page (High).** A page on another localhost port, or a DNS-rebound page, could read `/api/pending` and `/v1/audit` and approve pending actions, and a cross-origin `text/plain` POST could write a forged DENY to `/v1/audit`. Keyless mode now accepts only a loopback `Host` from the same origin, and `POST /v1/audit` requires `Content-Type: application/json`.
 - **An approval was not bound to the call's arguments (High).** An approved `send_email` could be replayed to another recipient, and a command replayed with a different redacted password. The gates now send `meta.args_digest`, a keyed HMAC-SHA256 of the tool name and arguments taken before redaction, and the server honours an approval only for a retry with the same digest. A central server older than 2.1.0 ignores the digest: upgrade it first.
 - **The bundled policies let an agent help itself (High).** `copy_file` could copy a denied file to `/tmp`; `append_file` was allowed where `write_file` was denied; the agent policies let the agent call the approve endpoints, run `vanzik approve`, read the saved API key, rewrite the policy, stop the server or edit its own hook settings. The bundled policies now deny these. They are glob rules on the command text and path, so they stop the plain forms, not a determined agent (see Known limits). Existing policies are not rewritten.
-- **A Go standard library CVE and a zlib CVE in the image (High).** GO-2026-6859 (`net/http`) and CVE-2026-4738 (zlib). Builds use Go 1.26.11, and the runtime image upgrades zlib. The image also upgrades libssl3 and libcrypto3 to 3.5.9-r1 for CVE-2026-95692, -107496, -95691 and -88823 (High) and -88822 (Medium).
+- **A Go standard library CVE and a zlib CVE in the image (High).** GO-2026-6859 (`net/http`) and CVE-2026-4738 (zlib). Builds use Go 1.26.11, and the runtime image upgrades zlib. The image also upgrades libssl3 and libcrypto3 to 3.5.9-r1 or later for CVE-2026-95692, -107496, -95691 and -88823 (High) and -88822 (Medium).
 - **Argument aliases let a second key hide the real value (Medium).** Each gate checked only the first non-empty key from a hard-coded list, so `{"command":"ls","cmd":"rm …"}` was checked as `ls`. Both gates now read one shared table and deny conflicting aliases (`conflicting_argument_alias`), before any check and whatever `--fail-mode` says.
 - **Redaction ran before approval matching (Medium).** An approved command with one password matched a replay with another. The digest is taken before redaction.
 - **The MCP gateway kept secret-named arguments in plain text (Medium).** `password`, `api_key` and similar argument values were in `/api/pending`, the audit log and the new dashboard card. They are now masked by name, as in the LLM API Proxy.
@@ -44,7 +44,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - `--upstream-header-timeout` on the LLM API Proxy.
-- Refusal rules `deny:llm_api_proxy:case_variant_key`, `deny:llm_api_proxy:event_type_mismatch` and `deny:llm_api_proxy:undecodable_content_encoding`, and `deny:gateway:conflicting_argument_alias` / `deny:llm_api_proxy:conflicting_argument_alias`.
+- Refusal rules `deny:llm_api_proxy:case_variant_key`, `deny:llm_api_proxy:event_type_mismatch`, `deny:llm_api_proxy:mixed_function_call`, `deny:llm_api_proxy:tool_name_conflict` and `deny:llm_api_proxy:undecodable_content_encoding`, and `deny:gateway:conflicting_argument_alias` / `deny:llm_api_proxy:conflicting_argument_alias`.
 - Counters `vanzik_llmproxy_undecodable_content_encoding_total{provider}` and `vanzik_llmproxy_event_type_mismatch_total{provider}`.
 - `args_digest` in gate request meta, so in audit entries, SSE events, webhooks and `/api/pending`.
 - The dashboard's pending card shows the request's redacted arguments.
@@ -58,7 +58,7 @@ All notable changes to this project will be documented in this file.
 - Approval audit text names the channel that resolved it instead of "by human"; keyless resolutions record `open`.
 - A `duplicate_argument_key` refusal writes an audit entry.
 - The MCP gateway reads the union of both alias lists. Eight argument shapes change from denied to forwarded (see Known limits).
-- Parsing a streamed event costs about 1.6 µs more than in 2.0.0 (benchmark averages on an Apple M4).
+- Parsing a streamed event costs about 1.5 µs more per Anthropic event and about 0.1 µs more per OpenAI event than in 2.0.0 (benchmark averages on an Apple M4). The line-ending, event-name and undecodable-body fixes add no measurable cost.
 - Docs state what the firewall gates and what it doesn't, give latency as a measured p99 with its hardware, and give "tamper-evident" only with its condition (`--audit-seal` with a key file).
 
 ### Fixed

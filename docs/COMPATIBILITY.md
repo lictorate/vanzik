@@ -67,8 +67,10 @@ are in [`THREAT_MODEL.md` § Known limits](THREAT_MODEL.md#known-limits).
 
 ### LLM API Proxy: refusals that are new in 2.1.0
 
-Each refusal is an HTTP 200 in the provider's shape with one audit entry,
-and none is subject to `--fail-mode allow`.
+Each refusal below is an HTTP 200 in the provider's shape with one audit
+entry, and none is subject to `--fail-mode allow`, except the first item:
+it is an ordinary policy check, so `--fail-mode` applies to it when the
+server can't answer.
 
 - Responses to the legacy `functions` API (`function_call`) are now
   policy-checked, streaming and non-streaming.
@@ -132,10 +134,11 @@ and none is subject to `--fail-mode allow`.
   Without `--api-key` on the proxy against a keyed central server, the entry
   goes through the `/v1/check` fallback and carries the engine's verdict on
   the last value of each duplicated key ([`OPERATIONS.md`](OPERATIONS.md)).
-- **Cost:** parsing a streamed event costs about 1.6 µs more than in 2.0.0
-  (benchmark averages on an Apple M4: about 1.5 µs from the Anthropic and
-  OpenAI parser fixes, about 0.1 µs from the line-ending, event-name and
-  undecodable-body fixes). The `/v1/check` latency gate passed.
+- **Cost:** parsing a streamed event costs about 1.5 µs more per Anthropic
+  event and about 0.1 µs more per OpenAI event than in 2.0.0 (benchmark
+  averages on an Apple M4). The line-ending, event-name and
+  undecodable-body fixes add no measurable cost. The `/v1/check` latency
+  gate passed.
 
 ### LLM API Proxy: flags
 

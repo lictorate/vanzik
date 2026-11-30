@@ -265,7 +265,7 @@ and the SDK manifests.
 
 `vanzik-mcp-gateway --version` and `vanzik-llm-proxy --version`
 print the binary's name, version and commit in the same form as
-`vanzik version`, e.g. `vanzik-mcp-gateway 2.0.0 (0d2852e)`. The wire
+`vanzik version`, e.g. `vanzik-mcp-gateway 2.1.0 (0d2852e)`. The wire
 binaries take the `--version` flag, not a `version` subcommand.
 
 ### 4.4 Same `pkg/` codebase
