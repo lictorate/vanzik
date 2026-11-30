@@ -10,6 +10,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -29,6 +31,10 @@ type openAIDeltaMessage struct {
 	Role      string                `json:"role,omitempty"`
 	Content   string                `json:"content,omitempty"`
 	ToolCalls []openAIToolCallDelta `json:"tool_calls,omitempty"`
+	// FunctionCall is the deprecated single-call shape (request
+	// `functions`). The OpenAI SDKs still surface it and frameworks
+	// still execute it, so it is gated like a tool_call.
+	FunctionCall *openAIToolCallFuncDelta `json:"function_call,omitempty"`
 }
 
 type openAIToolCallDelta struct {
@@ -88,10 +94,17 @@ type FeedResult struct {
 type protocolViolationKind uint8
 
 const (
-	// violationInterleavedToolUse (Anthropic): a second tool_use opened
-	// before the first closed, or start-seeded input conflicts with
-	// input_json_deltas. Anthropic emits blocks serially; an interleaved
-	// second tool_use would pass ungated once the first cycle resets.
+	// violationInterleavedToolUse (Anthropic): the stream cannot be read
+	// the way the SDKs read it. A second tool_use opened before the
+	// first closed; start-seeded input conflicts with input_json_deltas;
+	// a tool_use is out of its content position or reuses an index; an
+	// event, block or delta key differs from one the gate reads only in
+	// case; an input_json_delta's partial_json is null or missing; an
+	// event, block or delta type is not a string, or a content-block
+	// event's index is not an integer; a tool_use id or name is not a
+	// string; or message_start carries content. Anthropic emits blocks
+	// serially; an interleaved second tool_use would pass ungated once
+	// the first cycle resets.
 	violationInterleavedToolUse protocolViolationKind = iota
 
 	// violationOrphanedToolInput (Anthropic): input_json_delta with no
@@ -103,6 +116,26 @@ const (
 	// choice, so fragments would merge into an argument string the
 	// firewall gates and no client executes.
 	violationMultiChoiceToolCalls
+
+	// violationMixedFunctionCall (OpenAI): legacy function_call and
+	// tool_calls deltas in one cycle. No real upstream mixes them, and
+	// clients disagree on which one they execute.
+	violationMixedFunctionCall
+
+	// violationToolNameConflict (OpenAI): a call carries a second
+	// non-empty name fragment. SDKs disagree (openai-python
+	// concatenates, openai-node keeps the last), so no single name can
+	// be gated.
+	violationToolNameConflict
+
+	// violationCaseVariantKey (OpenAI): an envelope object carries a
+	// case variant of a key the gate reads (see hasOpenAICaseVariantKey).
+	violationCaseVariantKey
+
+	// violationEventTypeMismatch (Anthropic): an event's SSE `event:`
+	// name differs from its JSON `type`, or an event with data has no
+	// name. The SDKs dispatch on the name, the gate on the type.
+	violationEventTypeMismatch
 )
 
 // OpenAIToolCallAccumulator assembles streaming tool_call fragments
@@ -132,6 +165,11 @@ type OpenAIToolCallAccumulator struct {
 	// deltas, or -1. A second choice with tool_calls is a protocol
 	// violation, and only this choice's finish_reason closes the cycle.
 	toolCallChoice int
+
+	// sawToolCalls / sawFunctionCall record which call shape this
+	// cycle carries; both set is violationMixedFunctionCall.
+	sawToolCalls    bool
+	sawFunctionCall bool
 }
 
 // NewOpenAIToolCallAccumulator returns an accumulator with the given
@@ -158,6 +196,8 @@ func (a *OpenAIToolCallAccumulator) Reset() {
 	a.active = false
 	a.completed = false
 	a.toolCallChoice = -1
+	a.sawToolCalls = false
+	a.sawFunctionCall = false
 }
 
 // complete assembles the calls and latches `completed`. Every
@@ -241,11 +281,14 @@ func (a *OpenAIToolCallAccumulator) FeedEvent(rawEvent []byte) (FeedResult, erro
 	if err := json.Unmarshal(dataLine, &env); err != nil {
 		return FeedResult{}, fmt.Errorf("openai parser: malformed delta JSON: %w", err)
 	}
+	if hasOpenAICaseVariantKey(dataLine) {
+		return FeedResult{ProtocolViolation: true, violation: violationCaseVariantKey}, nil
+	}
 
 	// tool_call deltas can land on any choice.
 	hasToolCallDelta := false
 	for _, ch := range env.Choices {
-		if len(ch.Delta.ToolCalls) > 0 {
+		if len(ch.Delta.ToolCalls) > 0 || ch.Delta.FunctionCall != nil {
 			hasToolCallDelta = true
 			break
 		}
@@ -261,7 +304,7 @@ func (a *OpenAIToolCallAccumulator) FeedEvent(rawEvent []byte) (FeedResult, erro
 		// Accumulate before buffering so overflow aborts without
 		// storing the event.
 		for _, ch := range env.Choices {
-			if len(ch.Delta.ToolCalls) == 0 {
+			if len(ch.Delta.ToolCalls) == 0 && ch.Delta.FunctionCall == nil {
 				continue
 			}
 			// SECURITY: with n>1 each choice numbers its calls from
@@ -273,7 +316,23 @@ func (a *OpenAIToolCallAccumulator) FeedEvent(rawEvent []byte) (FeedResult, erro
 				return FeedResult{ProtocolViolation: true, violation: violationMultiChoiceToolCalls}, nil
 			}
 			a.toolCallChoice = ch.Index
-			for _, tc := range ch.Delta.ToolCalls {
+			if len(ch.Delta.ToolCalls) > 0 {
+				a.sawToolCalls = true
+			}
+			if ch.Delta.FunctionCall != nil {
+				a.sawFunctionCall = true
+			}
+			if a.sawToolCalls && a.sawFunctionCall {
+				return FeedResult{ProtocolViolation: true, violation: violationMixedFunctionCall}, nil
+			}
+			deltas := ch.Delta.ToolCalls
+			if ch.Delta.FunctionCall != nil {
+				// Legacy function_call is one call per message: it
+				// takes index 0, which no tool_call can share (mixing
+				// was refused above).
+				deltas = []openAIToolCallDelta{{Index: 0, Function: ch.Delta.FunctionCall}}
+			}
+			for _, tc := range deltas {
 				st, ok := a.byIndex[tc.Index]
 				if !ok {
 					st = &openAIToolCallState{Index: tc.Index}
@@ -284,10 +343,16 @@ func (a *OpenAIToolCallAccumulator) FeedEvent(rawEvent []byte) (FeedResult, erro
 				}
 				if tc.Function != nil {
 					st.HasFunction = true
-					// SECURITY: first non-empty name wins, matching
-					// client SDKs. Last-wins would let a second, different
-					// name be gated while the client executes the first.
-					if tc.Function.Name != "" && st.Name == "" {
+					// SECURITY: clients disagree on a name sent in
+					// more than one fragment (openai-python
+					// concatenates, so "bash" twice runs "bashbash";
+					// openai-node keeps the last), so a second
+					// non-empty fragment, identical or not, fails the
+					// stream closed.
+					if tc.Function.Name != "" {
+						if st.Name != "" {
+							return FeedResult{ProtocolViolation: true, violation: violationToolNameConflict}, nil
+						}
 						st.Name = tc.Function.Name
 					}
 					if tc.Function.Arguments != "" {
@@ -418,12 +483,15 @@ func totalArgsLen(byIndex map[int]*openAIToolCallState) int {
 
 // extractOpenAIDataLine returns the event's data payload (several
 // `data:` lines joined with '\n' per the SSE spec), whether it is the
-// `[DONE]` sentinel, and whether any `data:` line exists.
+// `[DONE]` sentinel, and whether any `data:` line exists. Lines end at
+// CRLF, CR or LF (cutSSELine).
 func extractOpenAIDataLine(rawEvent []byte) (dataLine []byte, isDone bool, hasData bool) {
 	const dataPrefix = "data: "
 	const dataPrefixShort = "data:" // some servers omit the space
 	var buf bytes.Buffer
-	for _, line := range bytes.Split(rawEvent, []byte("\n")) {
+	for rest := rawEvent; len(rest) > 0; {
+		var line []byte
+		line, rest = cutSSELine(rest)
 		if len(line) == 0 {
 			continue
 		}
@@ -450,4 +518,135 @@ func extractOpenAIDataLine(rawEvent []byte) (dataLine []byte, isDone bool, hasDa
 		return bb, true, true
 	}
 	return bb, false, true
+}
+
+// envelopeKeys maps each key the gate reads in one envelope object to
+// the keys it reads in the object (or each object of the array) under
+// that key; nil marks a leaf.
+type envelopeKeys map[string]envelopeKeys
+
+// openAIEnvelopeKeys covers the non-streaming response and the stream
+// chunk: the response, choices[], message or delta, tool_calls[], and
+// function or function_call.
+var openAIEnvelopeKeys = func() envelopeKeys {
+	function := envelopeKeys{"name": nil, "arguments": nil}
+	message := envelopeKeys{
+		"tool_calls":    {"index": nil, "id": nil, "function": function},
+		"function_call": function,
+	}
+	return envelopeKeys{
+		"model":   nil,
+		"choices": {"index": nil, "message": message, "delta": message, "finish_reason": nil},
+	}
+}()
+
+// openAIEnvelopeNames is every key in openAIEnvelopeKeys, once.
+var openAIEnvelopeNames = func() [][]byte {
+	seen := map[string]bool{}
+	var walk func(envelopeKeys)
+	walk = func(keys envelopeKeys) {
+		for name, sub := range keys {
+			seen[name] = true
+			walk(sub)
+		}
+	}
+	walk(openAIEnvelopeKeys)
+	names := make([][]byte, 0, len(seen))
+	for name := range seen {
+		names = append(names, []byte(name))
+	}
+	return names
+}()
+
+// hasOpenAICaseVariantKey reports whether an OpenAI envelope object in
+// data has a key that encoding/json would fold onto a key the gate
+// reads without being spelled exactly like it. encoding/json matches
+// keys case-insensitively (Unicode folding, so "ſ" matches "s") and
+// keeps the last, while the Python and JS SDKs read only the exact key:
+// with "function_call":{rm} and "Function_Call":{ls} the gate sees ls
+// and the client runs rm. A lone variant is refused too, as in the
+// Anthropic parser (hasCaseVariantKey). Data that is not JSON reports
+// false; the typed decode decides what happens to it.
+func hasOpenAICaseVariantKey(data []byte) bool {
+	// Every stream event comes through here, and decoding each envelope
+	// level costs several times the typed decode, so decode only when a
+	// string in data could be a variant spelling of a gated key.
+	if !hasFoldedNameString(data, openAIEnvelopeNames) {
+		return false
+	}
+	return envelopeHasCaseVariantKey(data, openAIEnvelopeKeys)
+}
+
+// hasFoldedNameString reports whether data holds a JSON string that
+// could unescape to a case variant of one of names (all lowercase
+// ASCII): one with a \u escape, or one with an uppercase or non-ASCII
+// byte that folds to a name. A variant spelling of a key must be such
+// a string: other escapes yield characters no name contains, and a
+// lowercase ASCII string folds only to itself.
+func hasFoldedNameString(data []byte, names [][]byte) bool {
+	for i := 0; i < len(data); i++ {
+		if data[i] != '"' {
+			continue
+		}
+		start := i + 1
+		folds := false
+		j := start
+		for ; j < len(data) && data[j] != '"'; j++ {
+			switch c := data[j]; {
+			case c == '\\':
+				if j+1 < len(data) && data[j+1] == 'u' {
+					return true
+				}
+				j++
+			case c >= 'A' && c <= 'Z', c >= 0x80:
+				folds = true
+			}
+		}
+		if folds {
+			s := data[start:min(j, len(data))]
+			for _, name := range names {
+				if bytes.EqualFold(s, name) {
+					return true
+				}
+			}
+		}
+		i = j
+	}
+	return false
+}
+
+// envelopeHasCaseVariantKey is hasOpenAICaseVariantKey without the
+// pre-scan, for the object, or array of objects, in data that keys
+// describes.
+func envelopeHasCaseVariantKey(data []byte, keys envelopeKeys) bool {
+	data = bytes.TrimLeft(data, " \t\r\n")
+	if len(data) == 0 {
+		return false
+	}
+	switch data[0] {
+	case '[':
+		var elems []json.RawMessage
+		if json.Unmarshal(data, &elems) != nil {
+			return false
+		}
+		for _, e := range elems {
+			if envelopeHasCaseVariantKey(e, keys) {
+				return true
+			}
+		}
+	case '{':
+		var obj map[string]json.RawMessage
+		if json.Unmarshal(data, &obj) != nil {
+			return false
+		}
+		if hasCaseVariantKey(obj, slices.Collect(maps.Keys(keys))) {
+			return true
+		}
+		for name, sub := range keys {
+			if v, ok := obj[name]; ok && sub != nil && envelopeHasCaseVariantKey(v, sub) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -137,13 +137,30 @@ func TestAnthropicParser_MalformedJSON(t *testing.T) {
 	}
 }
 
-// TestAnthropicParser_MissingEventLineToleratedViaJSONType — the type is
-// read from the JSON payload, so a missing `event:` line is fine.
-func TestAnthropicParser_MissingEventLineToleratedViaJSONType(t *testing.T) {
-	acc := NewAnthropicAccumulator(0)
+// TestAnthropicParser_MissingEventLineRefused — an event
+// with data but no `event:` line is refused, not dispatched on its JSON
+// type: both Anthropic SDKs skip an unnamed event, so the gate would
+// read a tool_use the client never sees (VR-17b, O-3). The same event
+// with its `event:` line is dispatched on the JSON type as before.
+func TestAnthropicParser_MissingEventLineRefused(t *testing.T) {
+	const data = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_y\",\"name\":\"bash\",\"input\":{}}}\n\n"
+
 	// content_block_start arrives without the `event:` line.
-	startEvent := []byte("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_y\",\"name\":\"bash\",\"input\":{}}}\n\n")
-	res, err := acc.FeedEvent(startEvent)
+	acc := NewAnthropicAccumulator(0)
+	res, err := acc.FeedEvent([]byte(data))
+	if err != nil {
+		t.Fatalf("start event: %v", err)
+	}
+	if !res.ProtocolViolation || res.violation != violationEventTypeMismatch {
+		t.Errorf("want an event_type_mismatch ProtocolViolation (no event: line), got %+v", res)
+	}
+	if acc.ActiveToolUseIndex() != -1 {
+		t.Errorf("active index = %d, want -1", acc.ActiveToolUseIndex())
+	}
+
+	// The same event with its `event:` line.
+	acc = NewAnthropicAccumulator(0)
+	res, err = acc.FeedEvent([]byte("event: content_block_start\n" + data))
 	if err != nil {
 		t.Fatalf("start event: %v", err)
 	}
@@ -161,6 +178,15 @@ func TestAnthropicParser_ActiveToolUseIndex(t *testing.T) {
 	acc := NewAnthropicAccumulator(0)
 	if got := acc.ActiveToolUseIndex(); got != -1 {
 		t.Errorf("idle: ActiveToolUseIndex = %d, want -1", got)
+	}
+	// A tool_use's index must be its content position: blocks 0-2 first.
+	for i := 0; i < 3; i++ {
+		if _, err := acc.FeedEvent([]byte(pvAnthropicTextStart(i))); err != nil {
+			t.Fatalf("text block %d: %v", i, err)
+		}
+		if _, err := acc.FeedEvent([]byte(pvAnthropicStop(i))); err != nil {
+			t.Fatalf("text block %d stop: %v", i, err)
+		}
 	}
 	startEvent := []byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_z\",\"name\":\"bash\",\"input\":{}}}\n\n")
 	if _, err := acc.FeedEvent(startEvent); err != nil {

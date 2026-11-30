@@ -265,7 +265,7 @@ and the SDK manifests.
 
 `vanzik-mcp-gateway --version` and `vanzik-llm-proxy --version`
 print the binary's name, version and commit in the same form as
-`vanzik version`, e.g. `vanzik-mcp-gateway 2.0.0 (0d2852e)`. The wire
+`vanzik version`, e.g. `vanzik-mcp-gateway 2.1.0 (0d2852e)`. The wire
 binaries take the `--version` flag, not a `version` subcommand.
 
 ### 4.4 Same `pkg/` codebase
@@ -429,7 +429,7 @@ The two proxies have very different surfaces here:
   ```json
   {
     "status": "ok",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "transport": "llm_api_proxy",
     "uptime_s": 412
   }
@@ -457,7 +457,7 @@ Per-request gating metrics are emitted on the **central server's**
 
 The `vanzik_llmproxy_*` series are counted in the proxy's own process,
 which serves no `/metrics` endpoint. Because `pkg/metrics` is one
-shared registry, the central server's `/metrics` does list all six
+shared registry, the central server's `/metrics` does list all eight
 series, but always at 0: nothing in the server process increments
 them. Don't alert on them. Observable proxy behaviour (denials,
 overflows surfacing as denials) lands in the central server's audit

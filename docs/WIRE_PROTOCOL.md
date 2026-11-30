@@ -2,7 +2,7 @@
 
 This document is the operator-facing description of the JSON wire format
 for the Vanzik `/v1/check` endpoint. It is the public contract between
-the proxy (Go) and any client SDK (Python, TypeScript, or third-party).
+the Vanzik server (Go) and any client SDK (Python, TypeScript, or third-party).
 
 The machine-readable spec lives at
 [`pkg/proxy/schema/v1/schema.json`](../pkg/proxy/schema/v1/schema.json)
@@ -36,7 +36,7 @@ The constant lives at `pkg/proxy.SchemaVersionV1` (Go) and
    unknown response fields (ignore-and-pass-through). Servers MUST
    tolerate unknown request fields (the Go decoder does this by default).
 4. Breaking changes ship as a separate `pkg/proxy/schema/v2` package
-   with its own `Version = "v2"` constant. The proxy will negotiate
+   with its own `Version = "v2"` constant. The server will negotiate
    between v1 and v2 by inspecting `schema_version` on the request.
 
 Strict clients that reject unknown response fields (a security-hardened
@@ -73,7 +73,7 @@ Fields are JSON-encoded; only `scope` is required.
 | `session_id`     | string            | optional | Required to use `cost.max_per_session` accumulation; also keyed by audit `Query`. |
 | `parent_session_id` | string         | optional | The session that started this one (an orchestrator's session for a sub-agent). Not used by policy; recorded in the audit entry's `request` so `GET /v1/sessions` can link parent and child sessions. Omitted when empty, so requests without it are unchanged. |
 | `est_cost`       | number ≥ 0        | optional | Estimated cost of this action in USD. Required for the `cost` scope. SDKs drop this field when its value is `0` to avoid spurious cost-scope evaluations. |
-| `meta`           | object<string,string> | optional | Free-form string-keyed metadata. Forwarded to notifiers and the audit log; may be redacted by `notify.DefaultRedactor`. |
+| `meta`           | object<string,string> | optional | Free-form string-keyed metadata. Forwarded to notifiers and the audit log; may be redacted by `notify.DefaultRedactor`. One key binds an approval: `args_digest`, the hex HMAC-SHA256 of the tool name and arguments that the LLM API Proxy and the MCP Gateway send. When the request that created an approval carried it, a retry presenting that `approval_id` is honoured only with the same `args_digest`; otherwise it is evaluated fresh. SDK requests don't send it, and their approvals are bound as before. |
 
 ### Example
 
@@ -146,7 +146,7 @@ is a subset of the v1 schema. Specifically:
 - They do **not** currently emit `schema_version`; the server defaults
   it. This is a documented optimization — adding `schema_version: "v1"`
   to every request is a no-op and forward-compatible.
-- Both fail closed by default when the proxy is unreachable (DENY
+- Both fail closed by default when the server is unreachable (DENY
   decision with `reason: "Vanzik unreachable (deny): …"` from Python,
   `"Vanzik unreachable: …"` from TypeScript). Both accept fail-open for
   callers whose threat model treats Vanzik as best-effort:

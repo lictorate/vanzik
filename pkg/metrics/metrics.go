@@ -143,6 +143,12 @@ type Registry struct {
 	llmProxyUndecodableToolCallMu    sync.Mutex
 	llmProxyUndecodableToolCallCount map[string]uint64
 
+	llmProxyUndecodableContentEncodingMu    sync.Mutex
+	llmProxyUndecodableContentEncodingCount map[string]uint64
+
+	llmProxyEventTypeMismatchMu    sync.Mutex
+	llmProxyEventTypeMismatchCount map[string]uint64
+
 	migrationStatusMu sync.Mutex
 	migrationStatus   map[migrationStatusKey]int64
 
@@ -160,20 +166,22 @@ type Registry struct {
 // NewRegistry returns an empty Registry with all series initialised.
 func NewRegistry() *Registry {
 	return &Registry{
-		requestRejectedCount:              map[string]uint64{},
-		approvalEvictedCount:              map[string]uint64{},
-		rateLimitEvictedCount:             map[string]uint64{},
-		sseDroppedCount:                   map[string]uint64{},
-		llmProxyBufferOverflowCount:       map[string]uint64{},
-		llmProxyNonStreamingOverflowCount: map[string]uint64{},
-		llmProxyProtocolViolationCount:    map[string]uint64{},
-		llmProxyUndecodableToolCallCount:  map[string]uint64{},
-		migrationStatus:                   map[migrationStatusKey]int64{},
-		notifyDroppedCount:                map[notifyDroppedKey]uint64{},
-		notifyDispatchHist:                map[string]*Histogram{},
-		requestDuration:                   newHistogram(durationBuckets),
-		policyEvalDuration:                newHistogram(durationBuckets),
-		auditWriteDuration:                newHistogram(durationBuckets),
+		requestRejectedCount:                    map[string]uint64{},
+		approvalEvictedCount:                    map[string]uint64{},
+		rateLimitEvictedCount:                   map[string]uint64{},
+		sseDroppedCount:                         map[string]uint64{},
+		llmProxyBufferOverflowCount:             map[string]uint64{},
+		llmProxyNonStreamingOverflowCount:       map[string]uint64{},
+		llmProxyProtocolViolationCount:          map[string]uint64{},
+		llmProxyUndecodableToolCallCount:        map[string]uint64{},
+		llmProxyUndecodableContentEncodingCount: map[string]uint64{},
+		llmProxyEventTypeMismatchCount:          map[string]uint64{},
+		migrationStatus:                         map[migrationStatusKey]int64{},
+		notifyDroppedCount:                      map[notifyDroppedKey]uint64{},
+		notifyDispatchHist:                      map[string]*Histogram{},
+		requestDuration:                         newHistogram(durationBuckets),
+		policyEvalDuration:                      newHistogram(durationBuckets),
+		auditWriteDuration:                      newHistogram(durationBuckets),
 	}
 }
 
@@ -235,6 +243,12 @@ func (r *Registry) Reset() {
 	r.llmProxyUndecodableToolCallMu.Lock()
 	r.llmProxyUndecodableToolCallCount = map[string]uint64{}
 	r.llmProxyUndecodableToolCallMu.Unlock()
+	r.llmProxyUndecodableContentEncodingMu.Lock()
+	r.llmProxyUndecodableContentEncodingCount = map[string]uint64{}
+	r.llmProxyUndecodableContentEncodingMu.Unlock()
+	r.llmProxyEventTypeMismatchMu.Lock()
+	r.llmProxyEventTypeMismatchCount = map[string]uint64{}
+	r.llmProxyEventTypeMismatchMu.Unlock()
 	r.migrationStatusMu.Lock()
 	r.migrationStatus = map[migrationStatusKey]int64{}
 	r.migrationStatusMu.Unlock()
@@ -568,6 +582,54 @@ func (r *Registry) LLMProxyUndecodableToolCallFor(provider string) uint64 {
 	return r.llmProxyUndecodableToolCallCount[provider]
 }
 
+// IncLLMProxyUndecodableContentEncoding increments
+// vanzik_llmproxy_undecodable_content_encoding_total{provider=...}. A 2xx
+// upstream response that still carries a Content-Encoding after the
+// transport's own gzip decoding (br, zstd, deflate, stacked, or an
+// encoding the proxy never asked for) cannot be inspected for tool
+// calls, yet the client would decode and act on it, so the proxy refuses
+// it fail-closed. A non-zero rate means an upstream is compressing with
+// an encoding the proxy does not negotiate. See pkg/llmproxy/forward.go.
+func (r *Registry) IncLLMProxyUndecodableContentEncoding(provider string) {
+	if provider == "" {
+		provider = "unknown"
+	}
+	r.llmProxyUndecodableContentEncodingMu.Lock()
+	r.llmProxyUndecodableContentEncodingCount[provider]++
+	r.llmProxyUndecodableContentEncodingMu.Unlock()
+}
+
+// LLMProxyUndecodableContentEncodingFor returns the current count (for tests).
+func (r *Registry) LLMProxyUndecodableContentEncodingFor(provider string) uint64 {
+	r.llmProxyUndecodableContentEncodingMu.Lock()
+	defer r.llmProxyUndecodableContentEncodingMu.Unlock()
+	return r.llmProxyUndecodableContentEncodingCount[provider]
+}
+
+// IncLLMProxyEventTypeMismatch increments
+// vanzik_llmproxy_event_type_mismatch_total{provider=...}. The Anthropic
+// SDKs dispatch a stream event on its SSE `event:` name (they skip `ping`
+// and unnamed events) while the proxy reads the JSON `type`; an event
+// whose name and type differ, or that has data but no name, would make
+// the gate and the client read different streams, so the proxy refuses
+// it fail-closed (deny:llm_api_proxy:event_type_mismatch). See
+// pkg/llmproxy/anthropic_parser.go.
+func (r *Registry) IncLLMProxyEventTypeMismatch(provider string) {
+	if provider == "" {
+		provider = "unknown"
+	}
+	r.llmProxyEventTypeMismatchMu.Lock()
+	r.llmProxyEventTypeMismatchCount[provider]++
+	r.llmProxyEventTypeMismatchMu.Unlock()
+}
+
+// LLMProxyEventTypeMismatchFor returns the current count (for tests).
+func (r *Registry) LLMProxyEventTypeMismatchFor(provider string) uint64 {
+	r.llmProxyEventTypeMismatchMu.Lock()
+	defer r.llmProxyEventTypeMismatchMu.Unlock()
+	return r.llmProxyEventTypeMismatchCount[provider]
+}
+
 // SetLLMProxyStreamsActive updates the active-streams gauge, mirroring the
 // llmproxy server's own counter on every stream entry/exit. It is set in
 // the llmproxy process but ships through the same metrics surface, so one
@@ -825,16 +887,21 @@ func (r *Registry) ObserveAuditWriteDuration(ms float64) { r.auditWriteDuration.
 
 // -- Histogram -------------------------------------------------------------------
 
-// durationBuckets are shared upper-bounds in milliseconds. The tail (2500,
-// 5000, 10000) covers events that are rare on the hot path but visible in
-// practice: a slow audit-file fsync, a policy reload contending with
-// Engine.Check, a rate-limit lock under heavy fan-out. Without these
-// buckets, anything over 1 s all lands in +Inf and p99 loses resolution.
+// durationBuckets are shared upper-bounds in milliseconds. The head
+// (0.05, 0.1) resolves the hot path, which runs well under 0.25 ms: with
+// 0.25 as the smallest bound, every /v1/check latency up to about 20k
+// RPS landed in the first bucket and p99 could not be read. The tail
+// (2500, 5000, 10000) covers events that are rare on the hot path but
+// visible in practice: a slow audit-file write, a policy reload
+// contending with Engine.Check, a rate-limit lock under heavy fan-out.
 //
-// These boundaries are treated as a stable contract: re-bucketing
-// invalidates historical Prometheus data. Only
-// append new boundaries at the tail; do not edit or reorder existing ones.
+// These boundaries are a stable contract: never edit or remove an
+// existing one, because that changes what its `le` series means and
+// invalidates historical Prometheus data. A new boundary may be added
+// anywhere; it adds a series and leaves every existing one unchanged.
+// TestDurationBuckets_Contract pins the list.
 var durationBuckets = []float64{
+	0.05, 0.1,
 	0.25, 0.5, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000,
 	2500, 5000, 10000,
 }
@@ -1018,11 +1085,17 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 		"LLM-proxy non-streaming upstream responses that exceeded --max-buffer-bytes and were converted to synthetic refusals, by provider.",
 		"provider", snapshotStringMap(&r.llmProxyNonStreamingOverflowMu, r.llmProxyNonStreamingOverflowCount))
 	writeLabeledCounter(w, "vanzik_llmproxy_protocol_violation_total",
-		"LLM-proxy streams refused fail-closed because the upstream's content-block ordering was structurally unsafe to gate (e.g. an interleaved second tool_use), by provider.",
+		"LLM-proxy responses refused fail-closed because their structure was unsafe to gate (e.g. an interleaved second tool_use, or an OpenAI or Anthropic key differing only in case, streaming or not), by provider.",
 		"provider", snapshotStringMap(&r.llmProxyProtocolViolationMu, r.llmProxyProtocolViolationCount))
 	writeLabeledCounter(w, "vanzik_llmproxy_undecodable_tool_call_total",
-		"LLM-proxy non-streaming responses refused fail-closed because the body failed strict decode yet still carried a tool call, which a lenient client SDK would have executed ungated, by provider.",
+		"LLM-proxy responses refused fail-closed because they carried a tool call the proxy could not decode the way a client SDK does (a non-streaming body that failed strict decode, or an OpenAI or Anthropic stream with a BOM-prefixed line), by provider.",
 		"provider", snapshotStringMap(&r.llmProxyUndecodableToolCallMu, r.llmProxyUndecodableToolCallCount))
+	writeLabeledCounter(w, "vanzik_llmproxy_undecodable_content_encoding_total",
+		"LLM-proxy 2xx responses refused fail-closed because they still carried a Content-Encoding the proxy could not decode, by provider.",
+		"provider", snapshotStringMap(&r.llmProxyUndecodableContentEncodingMu, r.llmProxyUndecodableContentEncodingCount))
+	writeLabeledCounter(w, "vanzik_llmproxy_event_type_mismatch_total",
+		"LLM-proxy Anthropic streams refused fail-closed because an event's SSE name and JSON type differed, or an event carried data without a name, by provider.",
+		"provider", snapshotStringMap(&r.llmProxyEventTypeMismatchMu, r.llmProxyEventTypeMismatchCount))
 	writeDeprecations(w)
 }
 

@@ -58,17 +58,10 @@ func (s *Server) dispatchStreamingUpstream(
 	target := *upstream
 	target.Path = joinPath(upstream.Path, path)
 
-	var bodyReader io.Reader
-	if len(body) > 0 {
-		bodyReader = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bodyReader)
+	req, err := newUpstreamRequest(ctx, http.MethodPost, &target, upstream.Host, srcHeader, body)
 	if err != nil {
 		return nil, fmt.Errorf("build streaming upstream request: %w", err)
 	}
-	copyForwardableHeaders(srcHeader, req.Header)
-	rewriteUserAgent(req.Header, srcHeader.Get("User-Agent"))
-	req.Host = upstream.Host
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
@@ -91,6 +84,65 @@ func (s *Server) copyStreamingResponseHeaders(w http.ResponseWriter, upstream *h
 	w.WriteHeader(upstream.StatusCode)
 }
 
+// refuseUndecodableStreamEncoding refuses a 2xx stream whose body still
+// carries a Content-Encoding after net/http's own gzip decoding (see
+// newUpstreamRequest): SSE frames the gate cannot parse would reach
+// the client undecoded. Nothing has been written yet, so the refusal is
+// a complete HTTP 200 SSE stream like any other: a non-2xx would make
+// the SDK raise before the agent sees the reason. Reports whether it
+// refused.
+func (s *Server) refuseUndecodableStreamEncoding(w http.ResponseWriter, r *http.Request, provider, model string, resp *http.Response) bool {
+	enc := undecodedContentEncoding(resp.Header)
+	if enc == "" {
+		return false
+	}
+	metrics.IncLLMProxyUndecodableContentEncoding(provider)
+	decision := undecodableEncodingDecision(provider, enc)
+
+	copyForwardableHeaders(resp.Header, w.Header())
+	w.Header().Del("Content-Length")
+	w.Header().Del("Content-Encoding")
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if provider == "anthropic" {
+		// The Anthropic SDKs reject a stream whose first event is not
+		// message_start; upstream's was discarded with the body.
+		_, _ = w.Write(anthropicMessageStartEvent(model))
+	}
+	_, _ = w.Write(s.buildRefusal(provider, decision,
+		&RefusalContext{Provider: provider, AnthropicToolUseIndex: -1, Model: model}))
+	// Flush before auditing so the refusal does not wait on the audit
+	// round trip, like the other stream refusals.
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+	s.auditStreamRefusal(r, provider, decision, "", "")
+	return true
+}
+
+// anthropicMessageStartEvent opens a synthetic Anthropic stream. Empty
+// model becomes "vanzik-refusal", like the non-streaming refusals.
+func anthropicMessageStartEvent(model string) []byte {
+	if model == "" {
+		model = "vanzik-refusal"
+	}
+	body, _ := json.Marshal(map[string]interface{}{
+		"type": "message_start",
+		"message": map[string]interface{}{
+			"id":            "vanzik-refusal",
+			"type":          "message",
+			"role":          "assistant",
+			"model":         model,
+			"content":       []interface{}{},
+			"stop_reason":   nil,
+			"stop_sequence": nil,
+			"usage":         map[string]interface{}{"input_tokens": 0, "output_tokens": 0},
+		},
+	})
+	return []byte("event: message_start\ndata: " + string(body) + "\n\n")
+}
+
 // streamingForwardError writes a 502 envelope. Only valid before any
 // bytes are sent; after that it would corrupt the SSE stream.
 func (s *Server) streamingForwardError(w http.ResponseWriter, err error) {
@@ -101,41 +153,92 @@ func (s *Server) streamingForwardError(w http.ResponseWriter, err error) {
 // blank-line terminator. A partial trailing event comes back with
 // io.EOF; callers should still dispatch it.
 //
+// SECURITY: a line ends at CRLF, a bare CR or a bare LF, as in the SSE
+// spec and every client SDK. Splitting on LF alone let `: x\rdata: {call}`
+// pass as one comment line while the clients ran the call. A CR at the
+// end of one read and an LF at the start of the next are one line
+// ending. If the CR ended the blank line that ends an event and its LF
+// has not arrived yet, the event is returned without waiting: the LF
+// then starts the next call, where a leading LF is never a blank line.
+// That is exact, because an LF there is either the rest of that CRLF or
+// a blank line with nothing pending, which no client acts on.
+//
 // Not bufio.Scanner: events can exceed its 64 KiB default. Not
 // ReadBytes: it buffers a whole line before returning, so a giant
-// newline-free blob would grow memory before the cap check. ReadSlice
-// returns at most one buffer per call, so maxEventBytes is enforced
-// every few KiB.
+// newline-free blob would grow memory before the cap check. Each step
+// takes at most the reader's buffered bytes, so maxEventBytes is
+// enforced every few KiB.
 func readSSEEvent(r *bufio.Reader, maxEventBytes int) ([]byte, error) {
 	var buf bytes.Buffer
 	atLineStart := true
+	afterCR := true // an LF here continues a CR line ending (see above)
 	for {
-		chunk, err := r.ReadSlice('\n')
-		if len(chunk) > 0 {
-			buf.Write(chunk)
-			if maxEventBytes > 0 && buf.Len() > maxEventBytes {
-				return buf.Bytes(), errSSEEventTooLarge
+		if r.Buffered() == 0 {
+			if _, err := r.Peek(1); err != nil {
+				if errors.Is(err, io.EOF) && buf.Len() > 0 {
+					return buf.Bytes(), io.EOF
+				}
+				return buf.Bytes(), err
 			}
 		}
-		if errors.Is(err, bufio.ErrBufferFull) {
-			// Line longer than the reader's buffer; keep draining it.
-			atLineStart = false
-			continue
+		avail, _ := r.Peek(r.Buffered())
+		take, blank := len(avail), false
+		if afterCR && avail[0] == '\n' {
+			take, afterCR = 1, false
+		} else if i := sseLineEnd(avail); i >= 0 {
+			// A blank line ends the event, but only when it is a whole
+			// line: the tail of an over-length line can be a lone CR or LF.
+			take, blank = i+1, atLineStart && i == 0
+			atLineStart, afterCR = true, avail[i] == '\r'
+		} else {
+			// No line end buffered: a line longer than the buffer, or one
+			// still arriving. Keep reading it.
+			atLineStart, afterCR = false, false
 		}
-		if err != nil {
-			if errors.Is(err, io.EOF) && buf.Len() > 0 {
-				return buf.Bytes(), io.EOF
+		buf.Write(avail[:take])
+		_, _ = r.Discard(take)
+		if maxEventBytes > 0 && buf.Len() > maxEventBytes {
+			return buf.Bytes(), errSSEEventTooLarge
+		}
+		if blank {
+			if afterCR && r.Buffered() > 0 {
+				if next, _ := r.Peek(1); next[0] == '\n' {
+					buf.WriteByte('\n')
+					_, _ = r.Discard(1)
+				}
 			}
-			return buf.Bytes(), err
-		}
-		// A blank line ends the event, but only when the chunk is the
-		// whole line: the tail of an over-length line can be exactly "\n".
-		wasLineStart := atLineStart
-		atLineStart = true
-		if wasLineStart && (bytes.Equal(chunk, []byte("\n")) || bytes.Equal(chunk, []byte("\r\n"))) {
 			return buf.Bytes(), nil
 		}
 	}
+}
+
+// sseLineEnd returns the index of the first CR or LF in b, or -1.
+func sseLineEnd(b []byte) int {
+	lf := bytes.IndexByte(b, '\n')
+	head := b
+	if lf >= 0 {
+		head = b[:lf]
+	}
+	if cr := bytes.IndexByte(head, '\r'); cr >= 0 {
+		return cr
+	}
+	return lf
+}
+
+// cutSSELine returns the first line of b without its line ending, and
+// the bytes after that ending. A line ends at CRLF, a bare CR or a bare
+// LF; the last line may have no ending. readSSEEvent keeps a CRLF in one
+// event, so the parsers see the lines the client SDKs see.
+func cutSSELine(b []byte) (line, rest []byte) {
+	i := sseLineEnd(b)
+	if i < 0 {
+		return b, nil
+	}
+	next := i + 1
+	if b[i] == '\r' && next < len(b) && b[next] == '\n' {
+		next++
+	}
+	return b[:i], b[next:]
 }
 
 var errSSEEventTooLarge = errors.New("sse event exceeded buffer cap")
@@ -162,11 +265,22 @@ func (s *Server) runPolicyCheck(ctx context.Context, tc ToolCallCheck) (Decision
 	// executor would act on a value that was never gated. This is a
 	// deny with nil error, so --fail-mode allow cannot override it.
 	if hasDuplicateJSONKeys(tc.RawArguments) {
-		return Decision{
+		d := Decision{
 			Allow:  false,
 			Reason: "tool call arguments contain duplicate JSON keys (ambiguous to gate; refused)",
 			Rule:   "deny:llm_api_proxy:duplicate_argument_key",
-		}, nil
+		}
+		// PolicyCheck never sees this call, so /v1/check writes nothing:
+		// record the refusal the client gets, as the conflicting-alias
+		// deny does. With no hook (tests, embedders) there is no entry.
+		// The wired hook posts to /v1/audit; when that is refused (a keyed
+		// central server and no --api-key on the proxy) it falls back to
+		// /v1/check, which records the engine's verdict on the last-wins
+		// arguments, not this deny (docs/OPERATIONS.md).
+		if s.RecordForcedAudit != nil {
+			s.RecordForcedAudit(ctx, &tc, d)
+		}
+		return d, nil
 	}
 	if s.PolicyCheck == nil {
 		return Decision{Allow: true, Rule: "allow:llm_api_proxy:no_hook"}, nil
@@ -307,6 +421,10 @@ func (s *Server) handleStreamingChatCompletion(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	if s.refuseUndecodableStreamEncoding(w, r, "openai", "", upstreamResp) {
+		return
+	}
+
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		s.streamingForwardError(w, errors.New("response writer does not support flushing"))
@@ -320,7 +438,7 @@ func (s *Server) handleStreamingChatCompletion(w http.ResponseWriter, r *http.Re
 }
 
 // handleStreamingAnthropicMessages mirrors handleStreamingChatCompletion.
-func (s *Server) handleStreamingAnthropicMessages(w http.ResponseWriter, r *http.Request, body []byte, _ *AnthropicMessagesRequest) {
+func (s *Server) handleStreamingAnthropicMessages(w http.ResponseWriter, r *http.Request, body []byte, req *AnthropicMessagesRequest) {
 	if !s.admitStream(w) {
 		return
 	}
@@ -336,6 +454,10 @@ func (s *Server) handleStreamingAnthropicMessages(w http.ResponseWriter, r *http
 	if upstreamResp.StatusCode < 200 || upstreamResp.StatusCode >= 300 {
 		s.copyStreamingResponseHeaders(w, upstreamResp)
 		_, _ = io.Copy(w, upstreamResp.Body)
+		return
+	}
+
+	if s.refuseUndecodableStreamEncoding(w, r, "anthropic", req.Model, upstreamResp) {
 		return
 	}
 
@@ -356,6 +478,13 @@ func (s *Server) handleStreamingAnthropicMessages(w http.ResponseWriter, r *http
 func (s *Server) runOpenAIStreamLoop(w http.ResponseWriter, flusher http.Flusher, r *http.Request, body io.Reader) {
 	acc := NewOpenAIToolCallAccumulator(hardCappedBufferBytes(s.cfg.MaxBufferBytes))
 	reader := bufio.NewReader(body)
+	// bomStream: a line of the stream began with a UTF-8 BOM. openai-node
+	// decodes each line separately and drops a leading BOM, so it runs a
+	// call on such a line, which the parser cannot see as a data line and
+	// would pass through; openai-python ignores the line. Clients
+	// disagree on what such a stream holds, so its first tool call
+	// refuses it rather than being gated.
+	bomStream := false
 
 	for {
 		event, err := readSSEEvent(reader, hardCappedBufferBytes(s.cfg.MaxBufferBytes*2))
@@ -376,12 +505,44 @@ func (s *Server) runOpenAIStreamLoop(w http.ResponseWriter, flusher http.Flusher
 		}
 
 		if len(event) > 0 {
-			result, ferr := acc.FeedEvent(event)
-			if ferr != nil && !result.Completed && !isEOF {
-				// Malformed non-completion delta: drop it rather than inject
-				// bytes. Corruption that affects a decision surfaces at
-				// completion, which fails closed below.
-				continue
+			// Stripped only so the parser sees the lines openai-node sees;
+			// a passed-through event keeps its BOMs.
+			feed, hasBOMLine := stripLineBOMs(event)
+			bomStream = bomStream || hasBOMLine
+			result, ferr := acc.FeedEvent(feed)
+			if bomStream && acc.active {
+				metrics.IncLLMProxyUndecodableToolCall("openai")
+				decision := undecodableToolCallDecision("openai")
+				refusal := s.buildRefusal("openai", decision,
+					&RefusalContext{Provider: "openai", AnthropicToolUseIndex: -1})
+				_, _ = w.Write(refusal)
+				flusher.Flush()
+				name, id := acc.pendingIdentity()
+				s.auditStreamRefusal(r, "openai", decision, name, id)
+				return
+			}
+			if ferr != nil && !result.Completed {
+				// SECURITY: an event the parser cannot decode that carries a
+				// tool call is refused, not dropped: openai-python reads a
+				// NaN or Infinity literal and runs the call, and dropping it
+				// would hand the client a stream the gate never read (O-4).
+				if undecodableStreamEventHasToolCall(feed) {
+					metrics.IncLLMProxyUndecodableToolCall("openai")
+					decision := undecodableToolCallDecision("openai")
+					refusal := s.buildRefusal("openai", decision,
+						&RefusalContext{Provider: "openai", AnthropicToolUseIndex: -1})
+					_, _ = w.Write(refusal)
+					flusher.Flush()
+					name, id := acc.pendingIdentity()
+					s.auditStreamRefusal(r, "openai", decision, name, id)
+					return
+				}
+				if !isEOF {
+					// Malformed non-completion delta with no call: drop it
+					// rather than inject bytes. Corruption that affects a
+					// decision surfaces at completion, which fails closed below.
+					continue
+				}
 			}
 			switch {
 			case ferr != nil && result.Completed:
@@ -446,6 +607,29 @@ func (s *Server) runOpenAIStreamLoop(w http.ResponseWriter, flusher http.Flusher
 			return
 		}
 	}
+}
+
+// stripLineBOMs returns event with one UTF-8 BOM removed from the start
+// of each line, and whether any line had one. openai-node decodes every
+// SSE line with a TextDecoder that drops a leading BOM, and
+// @anthropic-ai/sdk drops one from each line it splits. Lines end where
+// cutSSELine ends them, so a BOM after a bare CR counts.
+func stripLineBOMs(event []byte) ([]byte, bool) {
+	if !bytes.Contains(event, utf8BOM) {
+		return event, false
+	}
+	out := make([]byte, 0, len(event))
+	found := false
+	for rest := event; len(rest) > 0; {
+		line, after := cutSSELine(rest)
+		withEnding := rest[:len(rest)-len(after)]
+		if bytes.HasPrefix(line, utf8BOM) {
+			withEnding, found = withEnding[len(utf8BOM):], true
+		}
+		out = append(out, withEnding...)
+		rest = after
+	}
+	return out, found
 }
 
 // gateAndFlushOpenAI gates each completed call. On all-ALLOW it replays
@@ -530,6 +714,30 @@ func protocolViolationDecision(provider string, kind protocolViolationKind) Deci
 			Allow:  false,
 			Reason: "upstream returned tool calls on multiple choices; refused",
 			Rule:   "deny:llm_api_proxy:multi_choice_tool_calls",
+		}
+	case violationMixedFunctionCall:
+		return Decision{
+			Allow:  false,
+			Reason: "upstream mixed legacy function_call and tool_calls in one response; refused",
+			Rule:   "deny:llm_api_proxy:mixed_function_call",
+		}
+	case violationToolNameConflict:
+		return Decision{
+			Allow:  false,
+			Reason: "upstream streamed conflicting tool name fragments; refused",
+			Rule:   "deny:llm_api_proxy:tool_name_conflict",
+		}
+	case violationCaseVariantKey:
+		return Decision{
+			Allow:  false,
+			Reason: "upstream response carries keys that differ only in case; refused",
+			Rule:   "deny:llm_api_proxy:case_variant_key",
+		}
+	case violationEventTypeMismatch:
+		return Decision{
+			Allow:  false,
+			Reason: "upstream stream event's name does not match its type; refused",
+			Rule:   "deny:llm_api_proxy:event_type_mismatch",
 		}
 	default:
 		if provider == "anthropic" {
@@ -736,6 +944,11 @@ func fallbackFailModeRule(failMode string) string {
 func (s *Server) runAnthropicStreamLoop(w http.ResponseWriter, flusher http.Flusher, r *http.Request, body io.Reader) {
 	acc := NewAnthropicAccumulator(hardCappedBufferBytes(s.cfg.MaxBufferBytes))
 	reader := bufio.NewReader(body)
+	// bomStream: as in runOpenAIStreamLoop. @anthropic-ai/sdk drops one
+	// BOM from the start of each line, so a BOM-prefixed line is an
+	// event or data line to it; anthropic-python ignores the line. A
+	// client tool_use in such a stream is refused, not gated.
+	bomStream := false
 
 	for {
 		event, err := readSSEEvent(reader, hardCappedBufferBytes(s.cfg.MaxBufferBytes*2))
@@ -755,7 +968,22 @@ func (s *Server) runAnthropicStreamLoop(w http.ResponseWriter, flusher http.Flus
 		}
 
 		if len(event) > 0 {
-			result, ferr := acc.FeedEvent(event)
+			// Stripped only for the parser; a passed-through event keeps
+			// its BOMs.
+			feed, hasBOMLine := stripLineBOMs(event)
+			bomStream = bomStream || hasBOMLine
+			result, ferr := acc.FeedEvent(feed)
+			if bomStream && acc.ActiveToolUseIndex() >= 0 {
+				metrics.IncLLMProxyUndecodableToolCall("anthropic")
+				decision := undecodableToolCallDecision("anthropic")
+				refusal := s.buildRefusal("anthropic", decision,
+					&RefusalContext{Provider: "anthropic", AnthropicToolUseIndex: acc.ActiveToolUseIndex()})
+				_, _ = w.Write(refusal)
+				flusher.Flush()
+				name, id := acc.pendingIdentity()
+				s.auditStreamRefusal(r, "anthropic", decision, name, id)
+				return
+			}
 			if ferr != nil && !result.Completed && !isEOF {
 				// As in the OpenAI loop: drop malformed non-completion deltas.
 				continue
@@ -771,10 +999,19 @@ func (s *Server) runAnthropicStreamLoop(w http.ResponseWriter, flusher http.Flus
 				// SECURITY: interleaved tool_use, start input conflicting
 				// with deltas, or input with no block open cannot be gated
 				// safely: discard the buffer and refuse.
-				metrics.IncLLMProxyProtocolViolation("anthropic")
+				if result.violation == violationEventTypeMismatch {
+					metrics.IncLLMProxyEventTypeMismatch("anthropic")
+				} else {
+					metrics.IncLLMProxyProtocolViolation("anthropic")
+				}
 				decision := protocolViolationDecision("anthropic", result.violation)
 				refusal := s.buildRefusal("anthropic", decision,
 					&RefusalContext{Provider: "anthropic", AnthropicToolUseIndex: acc.ActiveToolUseIndex()})
+				if !acc.MessageStarted() {
+					// Refused at or before the first message_start (one
+					// carrying content): open the stream for the SDKs.
+					_, _ = w.Write(anthropicMessageStartEvent(""))
+				}
 				_, _ = w.Write(refusal)
 				flusher.Flush()
 				name, id := acc.pendingIdentity()

@@ -17,6 +17,9 @@ package mcpgw
 //        A filesystem call with a `paths` array gets one mapped check
 //        per path, and every one must ALLOW.
 //     3. If any check DENYs or REQUIRE_APPROVALs, the first one wins.
+//     Before (1), a mapped call whose alias arguments disagree (two
+//     keys of one role in gateclient's table) is denied with
+//     Rule="deny:gateway:conflicting_argument_alias" and no /v1/check.
 //
 //   --policy-mode fast:
 //     Only step (1). The mapped scope is informational only; operators
@@ -39,6 +42,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -111,6 +115,9 @@ type HTTPPolicyClient struct {
 	// denials made while the central server is unreachable. nil (the
 	// other fail modes, or --fail-audit-log "") records nothing.
 	fallback *gateclient.FallbackAuditWriter
+
+	// argsDigestKey keys meta["args_digest"] (gateclient.NewArgsDigestKey).
+	argsDigestKey [32]byte
 }
 
 // NewHTTPPolicyClient constructs a gate against cfg + an initial
@@ -118,12 +125,13 @@ type HTTPPolicyClient struct {
 // provider's Watch and call SetPolicy on every reload.
 func NewHTTPPolicyClient(cfg *Config, pol *policy.Policy) *HTTPPolicyClient {
 	c := &HTTPPolicyClient{
-		GuardURL:   cfg.GuardURL,
-		APIKey:     cfg.APIKey,
-		TenantID:   cfg.TenantID,
-		PolicyMode: cfg.PolicyMode,
-		FailMode:   cfg.FailMode,
-		HTTPClient: &http.Client{Timeout: DefaultGuardHTTPTimeout},
+		GuardURL:      cfg.GuardURL,
+		APIKey:        cfg.APIKey,
+		TenantID:      cfg.TenantID,
+		PolicyMode:    cfg.PolicyMode,
+		FailMode:      cfg.FailMode,
+		HTTPClient:    &http.Client{Timeout: DefaultGuardHTTPTimeout},
+		argsDigestKey: gateclient.NewArgsDigestKey(cfg.APIKey),
 	}
 	if cfg.FailMode == "fail-closed-with-audit" {
 		c.fallback = gateclient.NewFallbackAuditWriter(cfg.FailAuditLog)
@@ -149,6 +157,19 @@ func (c *HTTPPolicyClient) Check(ctx context.Context, req *ToolsCallRequest) (De
 		return Decision{Allow: false, Reason: "nil tools/call request", Rule: "deny:gateway:invalid_request"}, nil
 	}
 
+	// The mapped scope is resolved up front so an argument conflict is
+	// refused before any /v1/check call. Fast mode projects no arguments,
+	// so there is nothing to conflict.
+	mappedScope, mapped := "", false
+	if pol := c.policy.Load(); pol != nil && !strings.EqualFold(c.PolicyMode, "fast") {
+		mappedScope, mapped = pol.MapToolScope(req.FullName)
+	}
+	if mapped {
+		if conflict, ok := gateclient.FindArgConflict(req.Arguments, mappedScope); ok {
+			return c.denyArgConflict(ctx, req, mappedScope, conflict), nil
+		}
+	}
+
 	// 1. mcp_tool scope check. Always runs.
 	//
 	// ApprovalID propagation: when the host retries a tools/call with
@@ -163,7 +184,7 @@ func (c *HTTPPolicyClient) Check(ctx context.Context, req *ToolsCallRequest) (De
 		AgentID:    req.AgentID,
 		SessionID:  req.SessionID,
 		Command:    req.FullName,
-		Meta:       buildMcpMeta(req),
+		Meta:       buildMcpMeta(req, c.argsDigestKey[:]),
 		ApprovalID: req.ApprovalID,
 	}
 	decMCP, err := c.callV1Check(ctx, mcpAR)
@@ -174,23 +195,13 @@ func (c *HTTPPolicyClient) Check(ctx context.Context, req *ToolsCallRequest) (De
 		return decMCP, nil
 	}
 
-	// 2. Mapped-scope check (strict only).
-	if strings.EqualFold(c.PolicyMode, "fast") {
+	// 2. Mapped-scope check (strict only). No policy snapshot counts as
+	// no mapping, the same outcome as a tool no entry covers.
+	if !mapped {
 		return decMCP, nil
 	}
 
-	pol := c.policy.Load()
-	if pol == nil {
-		// No policy snapshot to read tool_scope_map from. Treat as
-		// "no mapping" — same outcome as a tool that no entry covers.
-		return decMCP, nil
-	}
-	mappedScope, ok := pol.MapToolScope(req.FullName)
-	if !ok {
-		return decMCP, nil
-	}
-
-	for _, mappedAR := range mappedActionRequests(req, mappedScope) {
+	for _, mappedAR := range mappedActionRequests(req, mappedScope, c.argsDigestKey[:]) {
 		decMapped, err := c.callV1Check(ctx, mappedAR)
 		if err != nil {
 			return c.failModeDecision(mappedAR, err), nil
@@ -217,11 +228,14 @@ func (c *HTTPPolicyClient) Check(ctx context.Context, req *ToolsCallRequest) (De
 const MetaGatewayConnectionKey = "gateway_connection"
 
 // buildMcpMeta builds the meta map sent on the mcp_tool /v1/check call.
-// Argument values are best-effort serialised so policy authors can
-// match on them via meta-aware patterns; secrets are redacted by the
-// downstream notify Redactor before the value lands in the audit log
-// (see docs/MCP_GATEWAY.md § 5).
-func buildMcpMeta(req *ToolsCallRequest) map[string]string {
+// The policy engine does not match on meta: it is carried into the audit
+// entry, the pending-approval card, SSE events and webhooks, so argument
+// values are serialised here (as arg_<name>) for people reading those.
+// Secret-named arguments are masked here by name (gateclient.IsSecretKeyName),
+// because the central redactor only matches `key=value` text; the
+// redactor still runs on the audit entry (see docs/MCP_GATEWAY.md § 5).
+// The args digest is taken from the unmasked bytes the bridge forwards.
+func buildMcpMeta(req *ToolsCallRequest, digestKey []byte) map[string]string {
 	out := map[string]string{
 		"namespace": req.Namespace,
 		"tool_name": req.ToolName,
@@ -234,8 +248,9 @@ func buildMcpMeta(req *ToolsCallRequest) map[string]string {
 		out[MetaGatewayConnectionKey] = req.ConnectionID
 	}
 	if len(req.Arguments) > 0 {
-		// Best-effort flatten so simple string args become discoverable
-		// rule attributes. Non-stringy values are JSON-encoded.
+		// Best-effort flatten so arguments become readable arg_<name>
+		// entries in the audit and approval views. Non-string values are
+		// JSON-encoded.
 		for k, v := range req.Arguments {
 			switch s := v.(type) {
 			case string:
@@ -245,8 +260,18 @@ func buildMcpMeta(req *ToolsCallRequest) map[string]string {
 					out["arg_"+k] = string(b)
 				}
 			}
+			// The central redactor matches `key=value`, not a bare
+			// value, so secret-named arguments are masked by name.
+			if gateclient.IsSecretKeyName(k) {
+				out["arg_"+k] = "[REDACTED]"
+			}
 		}
 	}
+	// The bytes the bridge forwards upstream on ALLOW, so an approval
+	// covers exactly what the tool receives. A Marshal error fails the
+	// forward too, so that call never runs.
+	forwarded, _ := json.Marshal(req.Arguments)
+	out[gateclient.MetaArgsDigestKey] = gateclient.ArgsDigest(digestKey, req.FullName, forwarded)
 	return out
 }
 
@@ -255,31 +280,32 @@ func buildMcpMeta(req *ToolsCallRequest) map[string]string {
 // operator's mcp_tool rules are the primary signal; the mapped scope
 // is a secondary safety net that catches dangerous arguments via the
 // existing scope rules without requiring duplicate mcp_tool rules.
-func buildMappedActionRequest(req *ToolsCallRequest, mappedScope string) policy.ActionRequest {
+func buildMappedActionRequest(req *ToolsCallRequest, mappedScope string, digestKey []byte) policy.ActionRequest {
 	ar := policy.ActionRequest{
 		Scope:      mappedScope,
 		AgentID:    req.AgentID,
 		SessionID:  req.SessionID,
-		Meta:       buildMcpMeta(req),
+		Meta:       buildMcpMeta(req, digestKey),
 		ApprovalID: req.ApprovalID,
 	}
 
 	switch mappedScope {
 	case "filesystem":
-		// Path is the primary signal. Look at common arg names; first
-		// non-empty wins. Action is inferred from the tool-name verb.
-		ar.Path = gateclient.FirstStringArg(req.Arguments, "path", "file_path", "filepath", "target_path", "destination", "src", "dst")
+		// Path is the primary signal: the first non-empty path, source or
+		// destination argument in the shared table's key order. Action is
+		// inferred from the tool-name verb.
+		ar.Path = gateclient.ScopeArg(req.Arguments, mappedScope, gateclient.ArgPath, gateclient.ArgSource, gateclient.ArgDestination)
 		ar.Action = gateclient.InferFilesystemAction(req.ToolName)
 		ar.Command = req.FullName
 
 	case "network":
-		ar.URL = gateclient.FirstStringArg(req.Arguments, "url")
-		ar.Domain = mappedDomain(req.Arguments, ar.URL)
+		ar.URL = gateclient.ScopeArg(req.Arguments, mappedScope, gateclient.ArgURL)
+		ar.Domain = mappedDomain(req.Arguments, mappedScope, ar.URL)
 		ar.Command = req.FullName
 
 	case "browser":
-		ar.URL = gateclient.FirstStringArg(req.Arguments, "url")
-		ar.Domain = mappedDomain(req.Arguments, ar.URL)
+		ar.URL = gateclient.ScopeArg(req.Arguments, mappedScope, gateclient.ArgURL)
+		ar.Domain = mappedDomain(req.Arguments, mappedScope, ar.URL)
 		ar.Action = req.ToolName
 		ar.Command = req.FullName
 
@@ -288,10 +314,10 @@ func buildMappedActionRequest(req *ToolsCallRequest, mappedScope string) policy.
 		// argument, fall back to the namespaced tool name + serialised
 		// args so a "shell:run" with command="rm -rf /" matches a
 		// shell-scope deny on "rm -rf *".
-		cmd := gateclient.FirstStringArg(req.Arguments, "command", "cmd", "script")
+		cmd := gateclient.ScopeArg(req.Arguments, mappedScope, gateclient.ArgCommand)
 		if cmd == "" {
 			cmd = req.FullName
-			if argStr := gateclient.FirstStringArg(req.Arguments, "args"); argStr != "" {
+			if argStr := gateclient.ScopeArg(req.Arguments, mappedScope, gateclient.ArgArgs); argStr != "" {
 				cmd = cmd + " " + argStr
 			}
 		}
@@ -300,12 +326,12 @@ func buildMappedActionRequest(req *ToolsCallRequest, mappedScope string) policy.
 	case "data":
 		// Data scope: value being submitted. Tool-name doubles as the
 		// action label so existing data rules can key on it.
-		ar.Command = gateclient.FirstStringArg(req.Arguments, "value", "content", "text", "data")
+		ar.Command = gateclient.ScopeArg(req.Arguments, mappedScope, gateclient.ArgValue)
 		if ar.Command == "" {
 			ar.Command = req.FullName
 		}
 		ar.Action = "form_input"
-		ar.URL = gateclient.FirstStringArg(req.Arguments, "url")
+		ar.URL = gateclient.ScopeArg(req.Arguments, mappedScope, gateclient.ArgURL)
 		if ar.URL != "" {
 			if u, err := url.Parse(ar.URL); err == nil {
 				ar.Domain = u.Hostname()
@@ -329,8 +355,8 @@ func buildMappedActionRequest(req *ToolsCallRequest, mappedScope string) policy.
 // one for a single path argument if it has one, so a denied file can't
 // ride along with allowed ones. A non-string entry is checked with an
 // empty path. Every other call gets the one buildMappedActionRequest check.
-func mappedActionRequests(req *ToolsCallRequest, mappedScope string) []policy.ActionRequest {
-	base := buildMappedActionRequest(req, mappedScope)
+func mappedActionRequests(req *ToolsCallRequest, mappedScope string, digestKey []byte) []policy.ActionRequest {
+	base := buildMappedActionRequest(req, mappedScope, digestKey)
 	if mappedScope != "filesystem" {
 		return []policy.ActionRequest{base}
 	}
@@ -365,9 +391,9 @@ func mappedActionRequests(req *ToolsCallRequest, mappedScope string) []policy.Ac
 // hostname argument counts only when there is no url argument: the model
 // writes the arguments, so it could otherwise pair an allow-listed domain
 // with a URL on another host. This matches the LLM API Proxy's projectDomain.
-func mappedDomain(args map[string]interface{}, rawURL string) string {
+func mappedDomain(args map[string]interface{}, scope, rawURL string) string {
 	if rawURL == "" {
-		return gateclient.FirstStringArg(args, "domain", "host", "hostname")
+		return gateclient.ScopeArg(args, scope, gateclient.ArgDomain)
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -387,6 +413,24 @@ func (c *HTTPPolicyClient) callV1Check(ctx context.Context, ar policy.ActionRequ
 		HTTPClient: c.HTTPClient,
 	}
 	return caller.CallV1Check(ctx, ar, gatewayFailModeRules)
+}
+
+// denyArgConflict refuses a call whose alias arguments disagree. The
+// engine never sees it, so the DENY is recorded through /v1/audit; a
+// failed record is logged and never changes the verdict.
+func (c *HTTPPolicyClient) denyArgConflict(ctx context.Context, req *ToolsCallRequest, mappedScope string, conflict gateclient.ArgConflict) Decision {
+	d := Decision{Allow: false, Reason: conflict.Reason(), Rule: "deny:gateway:conflicting_argument_alias"}
+	caller := gateclient.Caller{
+		GuardURL:   c.GuardURL,
+		APIKey:     c.APIKey,
+		TenantID:   c.TenantID,
+		UserAgent:  "vanzik-mcp-gateway/" + GatewayBuildVersion,
+		HTTPClient: c.HTTPClient,
+	}
+	if err := caller.RecordForcedAudit(ctx, buildMappedActionRequest(req, mappedScope, c.argsDigestKey[:]), d.Reason, d.Rule); err != nil {
+		log.Printf("vanzik-mcp-gateway: forced-audit record failed (refusal unaffected): %v", err)
+	}
+	return d
 }
 
 // failModeDecision translates a /v1/check failure into the configured

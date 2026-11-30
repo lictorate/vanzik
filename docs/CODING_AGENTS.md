@@ -20,7 +20,7 @@ vanzik setup
 Choose **Connect Claude Code** (or Cursor, Gemini CLI, Codex CLI). The item shows when the agent looks installed: its settings folder exists or its command is on your `PATH`. Setup asks two things:
 
 1. **If your policy has no rules for the agent**, whether to add them (see [The policy](#the-policy)).
-2. **If Vanzik isn't running**: let calls through with a warning (the default), or block them. See [Failing open or closed](#failing-open-or-closed).
+2. **If Vanzik isn't running**: block them (preselected for a new connection), or let calls through with a warning. See [Failing open or closed](#failing-open-or-closed).
 
 It then adds Vanzik's entry to the agent's user settings, so every project is covered, and keeps the old file as `<file>.vanzik-backup`. Everything else in the file stays as it was. New sessions of the agent pick it up. **Disconnect** in the same menu removes the entry, and uninstalling Vanzik removes every agent's entry.
 
@@ -33,7 +33,7 @@ It then adds Vanzik's entry to the agent's user settings, so every project is co
 | **ALLOW** | Carries on. Claude Code, Gemini CLI and Codex get no answer at all, so their own permission rules and prompts still apply: Vanzik only takes permissions away. Cursor needs an answer from every permission hook, so it gets `{"permission":"allow"}`; Cursor's docs don't say whether that skips Cursor's own approval prompts. |
 | **DENY** | Blocks the call. The agent sees the reason, e.g. *Vanzik blocked this: Keys and cloud credentials are off-limits to Claude Code (rule deny:filesystem:read)*. |
 | **REQUIRE_APPROVAL** | Waits up to 5 minutes for someone to approve it — in the dashboard (`http://127.0.0.1:8080/dashboard`), with `vanzik approve <id>`, or through a notifier your policy sets up. Approved, the call runs and is audited as approved; denied or unanswered, it's blocked and the agent is told why. |
-| *No answer* (server not running, wrong API key, input the hook can't read) | Fail-open (the default): the call goes ahead with a warning that it wasn't checked. Fail-closed: the call is blocked. |
+| *No answer* (server not running, input the hook can't read, a wrong API key while an approval is pending) | Fail-open (the hook's default): the call goes ahead with a warning that it wasn't checked. Fail-closed: the call is blocked. |
 
 While a call waits for approval, the agent shows the hook running; keep the dashboard open or set up a notifier. Setup gives the hook 330 seconds (330000 ms for Gemini CLI, which counts milliseconds), longer than the 5-minute wait: the agents let a call through when a hook runs out of time, so the hook always answers first.
 
@@ -41,13 +41,13 @@ When one call stands for several checks — a Codex patch that touches three fil
 
 ## Failing open or closed
 
-By default a hook that can't get a verdict lets the call through with a warning, so the agent keeps working when the server is stopped. With `--fail-closed` on the hook's command — what setup writes when you choose **Block them** — such a call is blocked instead, with the reason and rule `deny:hook:fail_closed`:
+Without `--fail-closed` (the hook command's own default, and what setup writes when you choose **Let calls through with a warning**) a hook that can't get a verdict lets the call through with a warning, so the agent keeps working when the server is stopped. With `--fail-closed` on the hook's command — what setup preselects for a new connection and writes when you choose **Block them** — such a call is blocked instead, with the reason and rule `deny:hook:fail_closed`:
 
 ```
 Vanzik blocked this Bash call because it couldn't check it: can't reach it at http://localhost:8080 (connection refused). Start the server with 'vanzik setup', then ask Claude to try again. (rule deny:hook:fail_closed)
 ```
 
-That covers the server being down or slow to answer, a rejected API key, an approval that can't be finished, and input the hook can't read. For Cursor, setup also sets Cursor's own `failClosed: true`, so a hook that crashes or times out blocks the call too. The other agents let a call through when the hook itself crashes or times out, whatever the flag says.
+That covers the server being down or slow to answer, a rejected API key (only an approval-gated call hits this: `/v1/check` itself needs no key, but waiting for the approval does), an approval that can't be finished, and input the hook can't read. For Cursor, setup also sets Cursor's own `failClosed: true`, so a hook that crashes or times out blocks the call too. The other agents let a call through when the hook itself crashes or times out, whatever the flag says.
 
 Choose fail-closed when an unchecked call is worse than a stalled agent. To switch modes, connect the agent again and choose the other answer (and, for Codex, trust the changed hook under `/hooks`).
 
@@ -108,6 +108,7 @@ A coding agent works on your real projects, so the starter policy's sandbox rule
 - **Files:** read and write anywhere, except keys and cloud credentials (`.ssh`, `.aws`, `.gnupg`: denied) and system folders (`/etc`, `/usr`, `C:/Windows`: no writes). `.env` files need approval.
 - **Shell:** any command, except fork bombs and raw disk writes (denied); `sudo`, `rm -rf`, `git push --force`, `git reset --hard`, `git clean`, `curl … | sh` and `Remove-Item -Recurse` need approval. A chained command is checked piece by piece, so `git status && rm -rf /` needs approval too. So is the script of `bash -c`, `eval` or a here-string fed to a shell, and the command behind a wrapper such as `env`, `timeout`, `sudo` or `npm exec` (see [Compound shell commands](POLICY_REFERENCE.md#compound-shell-commands)). A `bash -c` script Vanzik can't read (arithmetic, a heredoc, `case`) needs approval rather than being blocked.
 - **Web:** any site except cloud metadata endpoints.
+- **Vanzik itself:** denied are shell calls to the server's approve, deny and audit endpoints on `localhost`, `127.0.0.1` or `[::1]`, `vanzik approve` and `vanzik deny`, reading or writing Vanzik's config folder (`~/.config/vanzik`, `%APPDATA%\vanzik`: the API key and the policy), commands that stop it (`pkill`, `killall`, `kill` or `taskkill` naming `vanzik`; `launchctl` or `systemctl` with a stop, kill, disable, mask, unload, remove or bootout verb), and writing the agents' hook settings (`~/.claude/settings.json`, `~/.cursor/hooks.json`, `~/.gemini/settings.json`, `~/.codex/hooks.json`; a project's own `.claude/settings.json` matches too). `kill 1234`, `pkill node` and `systemctl status vanzik` are still allowed. These are glob matches on the command text and the path, so they stop the plain forms an agent tries first, not a determined one: a server reached by another hostname, a script or a variable gets past the endpoint rules. For the hook settings, the file tools and shell redirections are covered, but `cp` or an editor are not, and neither is a folder moved with `XDG_CONFIG_HOME` (Vanzik's config) or `CLAUDE_CONFIG_DIR`, `CURSOR_CONFIG_DIR`, `GEMINI_CLI_HOME` or `CODEX_HOME` (the agents' folders). Keep the API key and the config folder out of the agent's reach with the operating system too (a separate user, a sandbox).
 - **MCP tools and the browser:** the policy's normal rules.
 
 Each block uses `override_mode: replace`, so the base deny and approval lists don't apply on top (they would put everyday commands like `python -m pytest` behind approval). It is plain policy YAML — edit it like any other rule; the server reloads the file when you save. The blocks are [`configs/claude-code.yaml`](../configs/claude-code.yaml), [`configs/cursor.yaml`](../configs/cursor.yaml), [`configs/gemini-cli.yaml`](../configs/gemini-cli.yaml) and [`configs/codex.yaml`](../configs/codex.yaml); per-agent rules are explained in [`POLICY_REFERENCE.md`](POLICY_REFERENCE.md#per-agent-overrides).

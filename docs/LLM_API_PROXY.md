@@ -27,7 +27,8 @@ deployment topologies, fail-mode flag) see
                 │  (HTTP server, default 127.0.0.1:8081)│
                 │                                      │
                 │  ┌─ /v1/chat/completions  (OpenAI)   │
-                │  ├─ /v1/completions       (legacy)   │
+                │  ├─ /v1/completions  (legacy; stream │
+                │  │   gated, non-stream passthru)     │
                 │  ├─ /v1/messages          (Anthropic)│
                 │  ├─ /v1/embeddings        (passthru) │
                 │  ├─ /v1/models            (passthru) │
@@ -76,6 +77,7 @@ vanzik-llm-proxy \
 | `--listen`               | address to bind (host:port). A non-loopback address — including an empty host such as `:8081`, which binds every interface — requires `--proxy-api-key` (§ 8.1). | `127.0.0.1:8081`             |
 | `--upstream-openai`      | base URL for OpenAI-shape requests                        | `https://api.openai.com`     |
 | `--upstream-anthropic`   | base URL for Anthropic-shape requests                     | `https://api.anthropic.com`  |
+| `--upstream-header-timeout` | max wait for the provider's response headers; `0` disables. Non-streamed replies send headers only when generation ends, so keep it long. On expiry the proxy answers with a `502` error envelope (streaming and non-streaming alike). No idle timer applies once headers arrive. | `10m` |
 | `--guard-url`            | central server `/v1/check` URL (from `VANZIK_URL` when unset) | `http://127.0.0.1:8080`      |
 | `--api-key`              | bearer for `/v1/check` **and** `POST /v1/audit` (from `VANZIK_API_KEY`, then the key `vanzik setup` saved). Required for full forced-refusal audit fidelity when the central server is keyed (§ 5.4 Audit fidelity); without it those audits fall back to the lower-fidelity `/v1/check` path. | unset (warn) |
 | `--proxy-api-key`        | optional key the proxy itself enforces on inbound API requests; callers send it in the `X-Vanzik-Proxy-Auth` header (`<key>` or `Bearer <key>`). Empty = no proxy auth; required for a non-loopback `--listen` (§ 8.1). | unset |
@@ -111,7 +113,7 @@ separate concern (see § 3.2) — the proxy adds it on the
 
 `User-Agent` is rewritten to start with `vanzik-llm-proxy/<version>`,
 followed by the client's original User-Agent when it sent one
-(`vanzik-llm-proxy/2.0.0 openai-python/1.x`), so server-side logs at
+(`vanzik-llm-proxy/2.1.0 openai-python/1.x`), so server-side logs at
 OpenAI/Anthropic can identify proxied traffic. Spec-compliant: `User-Agent` is mutable per RFC 7231.
 
 The `Host` header is rewritten to the upstream's authority. Cookie
@@ -142,9 +144,9 @@ Two paths:
    field order, whitespace, and any caller-specific quirks the
    upstream might key on).
 4. Stream the upstream response back to the client. If the response
-   contains `tool_calls` (OpenAI) or `tool_use` content blocks
-   (Anthropic), gate them before forwarding the response body. See
-   § 5.
+   contains `tool_calls` or a legacy `function_call` (OpenAI) or
+   `tool_use` content blocks (Anthropic), gate them before forwarding
+   the response body. See § 5.
 
 #### Streaming (`stream: true` or `Accept: text/event-stream`)
 
@@ -157,11 +159,14 @@ Two paths:
 
 ### 3.3 Pass-through endpoints
 
-`/v1/embeddings` and `/v1/models` are forwarded as-is, with **no
-policy check and no audit entry** — there are no tool calls in the
-response, so nothing reaches `/v1/check`. This is honest
-about coverage: the proxy is for tool-call gating, not for blocking
-the agent from talking to the model.
+`/v1/embeddings`, `/v1/models` and **non-streaming** `/v1/completions`
+are forwarded as-is, with **no policy check and no audit entry**:
+nothing reaches `/v1/check`. Embeddings and model lists carry no tool
+calls, and no client SDK runs a tool call from a legacy Completion.
+Streaming `/v1/completions` goes through the same stream loop as chat
+completions. This is honest about coverage: the proxy is for tool-call
+gating, not for blocking the agent from talking to the model. See
+[Known limits](THREAT_MODEL.md#known-limits).
 
 ---
 
@@ -188,15 +193,30 @@ It has 47 entries:
 
 The capitalised names are Claude Code's built-in tools. A mapping
 carries no argument names: which arguments feed the check is fixed per
-scope (`pkg/llmproxy/gate.go`):
+scope, in one table the MCP gateway shares
+(`pkg/internal/gateclient/args.go`):
 
 | Scope | `command` | Other fields |
 |---|---|---|
 | `shell` | the `command` / `cmd` / `script` / `code` argument; else the tool name | — |
-| `filesystem` | `<tool_name> <path>` | `path` from `path`, `file_path`, `notebook_path`, `filepath`, `target`, `target_path`, `filename`, `file`, `destination`, `src` or `dst`; `action` inferred from the tool name (read / write / delete …) |
+| `filesystem` | `<tool_name> <path>` | `path` from the first of `path`, `file_path`, `notebook_path`, `filepath`, `target`, `target_path`, `filename`, `file`, `destination`, `src` or `dst` (the path names are one group of aliases, `destination` and `dst` another, `src` a third); `action` inferred from the tool name (read / write / delete …) |
 | `network` | `<tool_name> <url>` | `url` from `url`, `uri`, `endpoint` or `target_url`; `domain` from that URL's host, else a `domain` / `host` / `hostname` argument |
 | `browser` | `<tool_name> <url>` | `url` and `domain` as for `network`; `action` is the tool name |
+| `data` | the `value` / `content` / `text` / `data` argument; else the tool name | — |
 | `unmapped` | the tool name | — |
+
+The names in one cell are aliases: the check reads the first one set,
+but the tool reads whichever one its signature names. A tool call that
+sets two aliases to different non-empty strings, such as
+`{"command": "ls", "cmd": "rm -rf /"}`, is denied with rule
+`deny:llm_api_proxy:conflicting_argument_alias` before any `/v1/check`
+call, whatever `--fail-mode` says, and recorded through the forced-audit
+path (§ 5.4 Audit fidelity). The rule and reason name the keys, not
+their values; the audit entry's request carries the redacted arguments,
+like any other entry. Equal values pass, and so do different roles:
+`src` and `dst` may differ. A `data`
+tool's `url` / `uri` / `endpoint` / `target_url` arguments are aliases
+too, though the proxy doesn't project them.
 
 ### 4.2 Policy-YAML override
 
@@ -288,9 +308,20 @@ Critical observations:
 - `tool_calls[i].id` may appear only on the **first** delta for that
   index. Subsequent deltas for the same index have only `function`
   fields.
-- `function.name` may be split across deltas in principle; in practice
-  it always arrives whole on the first delta. The accumulator handles
-  fragmentation for both `name` and `arguments` defensively.
+- `function.name` arrives whole on the first delta in practice. Clients
+  disagree on a name sent in fragments (openai-python concatenates them,
+  openai-node keeps the last), so the proxy refuses a stream that sends
+  a second non-empty name fragment for the same call, identical or not
+  (`deny:llm_api_proxy:tool_name_conflict`, § 5.4): openai-python turns
+  `bash` sent twice into `bashbash`. `arguments` fragments are
+  concatenated.
+- A request that sends the deprecated `functions` parameter gets
+  `delta.function_call` (one call, no `id`, `finish_reason:
+  "function_call"`) instead of `tool_calls`. The OpenAI SDKs still
+  surface it and frameworks still execute it, so it is gated exactly
+  like a `tool_calls` entry, streaming and non-streaming. A stream that
+  carries both shapes is refused
+  (`deny:llm_api_proxy:mixed_function_call`).
 - `arguments` is a **JSON-encoded string** in the wire format (yes — the
   field is a string, not an object). Concatenating fragments and
   parsing the result yields the actual argument object.
@@ -398,6 +429,16 @@ Algorithm (Anthropic): identical structure, but:
   `content_block_start` was a `tool_use`), not per `finish_reason`.
 - Plain `text` blocks pass through immediately. Only `tool_use` blocks
   buffer.
+- Provider-executed blocks pass through ungated, including their
+  `input_json_delta` fragments, when the block's index is its position
+  in the message's content and no earlier block used that index:
+  `server_tool_use` (server tools such as web search, web fetch and
+  code execution) and `mcp_tool_use` (the MCP connector). The provider
+  runs these calls and client SDKs never execute them. Their result
+  blocks (`web_search_tool_result`, `mcp_tool_result`, ...) arrive
+  whole and also pass through. The request fields that enable them
+  (`tools[].type`, `mcp_servers`) are not inspected, so these calls are
+  neither gated nor audited: see [Known limits](THREAT_MODEL.md#known-limits).
 - The buffer scope is **the bytes for that one block**, from
   `content_block_start` through `content_block_stop`. Other content
   blocks (text, image) flow around the buffered tool block in arrival
@@ -481,6 +522,13 @@ getting, and carries `usage`, which the Anthropic SDKs'
 `messages.stream()` reads on every `message_delta` (without it they
 raise `AttributeError`).
 
+The refusal does not include a `message_start`: on a conformant stream
+the upstream's has already been forwarded. A stream refused as
+malformed before any `message_start` reached the client (for example
+one whose `message_start` carries content) gets a synthetic one first.
+A policy deny of a `tool_use` that arrives before any `message_start`
+gets none: both SDKs then raise an error, and nothing runs.
+
 #### Malformed tool calls fail closed (v1.0)
 
 A tool call that **completes** with arguments that are not valid JSON —
@@ -510,10 +558,46 @@ not imply "the client cannot use it".
 
 Before falling back to passthrough the proxy asks the narrower
 question — does this body carry a tool call at all? — using a probe that
-constrains only the path to `tool_calls` / `tool_use` and nothing else.
+constrains only the path to `tool_calls`, `function_call` / `tool_use`
+and nothing else. The probe reads the body the way Python's
+`json.loads` on bytes does (openai-python and anthropic-python decode
+responses that way): it skips a leading UTF-8 byte order mark, and it
+reads a UTF-16 or UTF-32 body, detected by its byte order mark or, as
+in RFC 4627 §3, by which of its first four bytes are zero.
+`encoding/json` reads neither, while the SDK runs the calls in both.
 If one is present the response is refused under the fixed rule
 `deny:llm_api_proxy:undecodable_tool_call`. If none is present the body
-passes through unchanged.
+passes through unchanged: a UTF-16 answer with no call carries nothing
+to gate, so it reaches the client as before.
+
+Some OpenAI bodies the probe cannot read either: a `choices` array with
+a wrong-typed element (`[{...}, 5]`), or a `NaN`, `Infinity` or
+`-Infinity` literal, which Python's `json` accepts and openai-python
+and LangChain then act on (openai-node acts on the type error). For
+those the proxy looks only at the keys: the body is refused if any
+JSON string in it, unescaped and compared without case, is `tool_calls`
+or `function_call` (so `"tool\u005fcalls"` and `"Tool_Calls"` count),
+and passed through unchanged if none is. A text-only answer that
+happens to carry an empty `"tool_calls": []` beside such a literal is
+refused too: there is no reading of it the proxy can trust. Anthropic
+bodies get the same treatment with the block type `tool_use`:
+anthropic-python reads a `NaN` or `Infinity` literal and its tool runner
+runs the call, and `@anthropic-ai/sdk` runs one beside a wrong-typed
+`content` element.
+
+The same rule refuses an OpenAI or Anthropic **stream** in which any
+line starts with a UTF-8 byte order mark (the stream's first bytes, or
+any later line), at its first tool call. openai-node decodes each SSE
+line on its own and drops a leading mark, and @anthropic-ai/sdk drops
+one from each line it splits, so such a line is an event or data line
+to them and they run the call on it; openai-python and
+anthropic-python ignore the line. A line starts after CRLF, a bare CR
+or a bare LF, so a mark after a bare CR counts. The clients disagree
+on what the stream holds. The proxy reads such a line as
+openai-node does only to see whether it carries a call (the
+case-variant check below sees it too); it does not gate it: it
+refuses, stream-shaped, and audits once. Such a stream with no tool
+call is forwarded unchanged, marks included.
 
 **Where to see it.** The refusal is recorded in the **central audit
 trail** with the DENY the client actually received, via the same
@@ -523,7 +607,7 @@ which is the signal to alert on. The proxy also increments
 `vanzik_llmproxy_undecodable_tool_call_total{provider}`, but it counts
 in the proxy process, which **serves no `/metrics`** (see
 [`OBSERVABILITY.md`](OBSERVABILITY.md)). The central server's
-`/metrics` does list all six `vanzik_llmproxy_*` series (the two
+`/metrics` does list all eight `vanzik_llmproxy_*` series (the two
 binaries share one metrics registry), but nothing there increments
 them, so they always read 0. Don't alert on any of them; alert on the
 audit rule.
@@ -541,8 +625,10 @@ Two details worth knowing:
 A non-zero rate on that counter usually means an OpenAI-compatible shim
 (vLLM, Ollama, LiteLLM, a cloud gateway) is stringifying a numeric field.
 Worth fixing at the source: each one is a call your agent did not get to
-make. Streaming responses are unaffected — they are gated by the
-accumulator, which has its own fail-closed defences.
+make. In a stream, an OpenAI event the parser cannot decode is
+dropped, as before, unless it carries a tool call by the same test (the
+stream probe for `delta.tool_calls` / `delta.function_call`, else the
+keys); then the stream is refused under the same rule.
 
 #### Ungateable streams fail closed (v1.0)
 
@@ -555,18 +641,25 @@ refused rather than forwarded, each under its own stable rule string:
 
 | Rule | Trigger |
 |---|---|
-| `deny:llm_api_proxy:tool_use_interleaved` | **Anthropic.** A second `tool_use` content block opened before the first closed, or a block's `content_block_start.input` carries real arguments *and* `input_json_delta` fragments stream for the same block. Two argument sources, no way to tell which one the client will use. |
-| `deny:llm_api_proxy:orphaned_tool_input` | **Anthropic.** An `input_json_delta` arrived while no `tool_use` block was open. The fragments belong to a call the firewall never saw start, so no gate cycle can ever evaluate them. |
+| `deny:llm_api_proxy:tool_use_interleaved` | **Anthropic.** A second `tool_use` content block opened before the first closed, or a block's `content_block_start.input` carries real arguments *and* `input_json_delta` fragments stream for the same block. Two argument sources, no way to tell which one the client will use. Also a `tool_use` whose index is not its position in the message's content, or reuses an index an earlier block of the message had: the SDKs apply its deltas to `content[index]`, another block, so the gate would evaluate arguments the `tool_use` never receives. Also any event with a key that differs from `type`, `index`, `content_block` or `delta` only in case, a `content_block_start` whose `content_block` has a key that differs from `type`, `id`, `name` or `input` only in case, and a `content_block_delta` whose `delta` has a key that differs from `type`, `partial_json` or `text` only in case: Go's JSON decoder matches keys case-insensitively and the SDKs match them exactly, so the firewall and the client would read different values (a `"Type":"ping"` beside `"type":"content_block_start"` would otherwise hide a whole `tool_use`, and a `"Type":"text_delta"` beside `"type":"input_json_delta"` its arguments). Also an `input_json_delta` whose `partial_json` is `null` or missing: the firewall reads it as empty, while `@anthropic-ai/sdk` appends the literal `null` or `undefined` to the arguments. (Other non-string values fail to decode, and the event is dropped, not forwarded.) The firewall reads every event the way the SDKs do: the last of duplicate keys, and `null` as `null`. So a stream is also refused for an event, `content_block` or `delta` whose `type` is not a string (a `"type":null` after the real one makes both SDKs drop the event, which Go's struct decode would have kept); a `content_block_start`, `content_block_delta` or `content_block_stop` whose `index` is missing, `null` or not an integer (`@anthropic-ai/sdk` writes such a delta to `content["null"]`, not to block 0); a `tool_use` whose `id` or `name` is not a string; and a `message_start` whose `message.content` is anything but `[]` (both SDKs start the message from it, so a `tool_use` there would reach the client without a `content_block_start` for the firewall to gate). A second `content_block` or `delta` object replaces the first, as in the SDKs. A refusal at the first `message_start` opens the stream with a synthetic one. |
+| `deny:llm_api_proxy:orphaned_tool_input` | **Anthropic.** An `input_json_delta` arrived for a block other than the one it may feed. While a `tool_use` is open, only that `tool_use`'s index may receive input: a delta for any other index would be forwarded after the gate, unread by it. With no `tool_use` open, only a provider-executed block (`server_tool_use`, `mcp_tool_use`) open at its index in place may: its index must equal its position in the message's content, and no earlier block of the message may have used that index. The SDKs apply a delta to `content[index]` whether or not that block has stopped, so either case would hand the fragments to another block, possibly an already-gated `tool_use`. |
+| `deny:llm_api_proxy:event_type_mismatch` | **Anthropic.** An event with data whose SSE `event:` name is missing, empty, or not exactly its JSON `type` (compared with the last `type` value, as the SDKs read it). Both Anthropic SDKs dispatch on the name: they skip an event named `ping` or with no name, raise on `error`, and dispatch any other name on the JSON `type`; anthropic-python also skips an empty name, which `@anthropic-ai/sdk` dispatches. The firewall dispatches on the type, so an input delta sent as `event: ping` was gated as part of the arguments while the SDKs dropped it (the gate allowed `{"command":"ls","x":"rm -rf /"}`, the SDKs ran `rm -rf /`). Names are compared exactly, so a trailing space or a case variant (`Content_Block_Delta`) is refused too; the field name must be exactly `event`. A real `ping` (`event: ping`, `"type":"ping"`) and events without data are unaffected. Counted in `vanzik_llmproxy_event_type_mismatch_total{provider}`. A stream whose intermediary strips `event:` lines is refused; the SDKs could not read it anyway. |
+| `deny:llm_api_proxy:undecodable_content_encoding` | **Both providers, streaming and non-streaming.** A 2xx upstream response still carried a `Content-Encoding` after the proxy's own decoding. The proxy never forwards the client's `Accept-Encoding`: it lets Go's HTTP transport negotiate gzip and decode it, so the gate always reads plain bytes. What remains encoded (`br`, `zstd`, `deflate`, stacked encodings, or an encoding the upstream sent unasked) cannot be read, and the client would decode and run it. The refusal is an HTTP 200 in the provider's shape, and `vanzik_llmproxy_undecodable_content_encoding_total{provider}` counts it. Clients receive uncompressed bodies from the proxy, and `--max-buffer-bytes` bounds the decoded size. |
 | `deny:llm_api_proxy:multi_choice_tool_calls` | **OpenAI.** Tool-call deltas arrived on more than one `choices[].index`. `tool_calls[i].index` is unique only *within* a choice, so two choices' fragments would merge into a single argument string the firewall gates and no client executes. |
+| `deny:llm_api_proxy:mixed_function_call` | **OpenAI.** One response streamed both a legacy `function_call` and `tool_calls`. No real upstream mixes them, and clients disagree on which one they execute. |
+| `deny:llm_api_proxy:tool_name_conflict` | **OpenAI.** A call (`tool_calls[i]` or a legacy `function_call`) carried a second non-empty `name` fragment, identical to the first or not. openai-python concatenates the fragments (`bash` twice becomes `bashbash`) and openai-node keeps the last, so no single name can be gated. A server that repeats the full name on every delta is refused too. |
+| `deny:llm_api_proxy:case_variant_key` | **OpenAI, streaming and non-streaming; Anthropic, non-streaming.** An envelope object (the response, `choices[]`, `message`, `delta`, `tool_calls[]`, `function`, `function_call`) carries a key that differs only in case from a key the gate reads, such as `Function_Call` beside `function_call`. Go's decoder matches keys case-insensitively (with Unicode folding, so `ſ` matches `s`) and keeps the last; the SDKs read only the exact key, so the gate would evaluate one call and the client run another. A variant without the exact key beside it is refused too, as in the Anthropic check above. The check runs on every gated OpenAI body and stream event, including a body behind a BOM or in UTF-16. Exact duplicate keys are not refused: every parser keeps the last. The same check runs on a non-streaming Anthropic body, on the message (`id`, `type`, `role`, `model`, `content`, `stop_reason`, `usage`) and on each content block (`type`, `text`, `id`, `name`, `input`): a `"Content":[]` beside `"content"` hid a `tool_use` the SDKs and both tool runners ran. Anthropic streams refuse their variants under `tool_use_interleaved` (above). |
 
-All three discard the buffered bytes and stop reading upstream. None is
-subject to `--fail-mode allow`: the guard is healthy, it simply cannot
-see what the client will execute.
+Every rule above discards the buffered bytes and stops reading upstream.
+None is subject to `--fail-mode allow`: the guard is healthy, it simply
+cannot see what the client will execute.
 
-**All three are recorded in the central audit trail**, as are the two
+**Every rule above is recorded in the central audit trail**, as are the
 buffer-cap refusals (`deny:llm_api_proxy:buffer_overflow`, emitted both
 for one oversized SSE event and for cumulative arguments past
-`--max-buffer-bytes`). Each entry carries the rule, tenant, agent and
+`--max-buffer-bytes`, and
+`deny:llm_api_proxy:non_streaming_buffer_overflow` for a non-streaming
+body past it). Each entry carries the rule, tenant, agent and
 provider, plus whatever tool identity the parser observed before
 refusing — often none, since a stream refused because its bytes cannot
 be bound to a call is by definition one where no call assembled.
@@ -609,6 +702,12 @@ which still writes a transport-tagged entry (carrying the *engine* verdict,
 not the DENY). So fidelity degrades to the lower-fidelity path without
 `--api-key`, but audit **coverage never does** — a forced refusal is always
 recorded one way or the other.
+
+That includes `deny:llm_api_proxy:duplicate_argument_key`. The proxy
+refuses arguments with a duplicate JSON key before any policy check, and
+records the refusal through `/v1/audit`. On the fallback, `/v1/check`
+records the engine's verdict on the arguments as Go reads them (the last
+value of each duplicated key), not the duplicate-key DENY the client got.
 
 ### 5.5 Byte-identity invariant on ALLOW
 
@@ -657,8 +756,11 @@ Why 1 MiB:
   clients (and their connection pools) are shared.
 - When the client closes the connection, the proxy cancels both the
   upstream read and any in-flight `/v1/check` call, then drops buffers.
-- An SSE event is read up to its `\n\n` delimiter with no fixed line
-  limit other than `--max-buffer-bytes`.
+- An SSE event is read up to the blank line that ends it, with no fixed
+  line limit other than `--max-buffer-bytes`. A line ends at CRLF, a
+  bare CR or a bare LF, as in the SSE spec and every client SDK; a CR
+  and the LF after it are one line ending, even when they arrive in
+  separate reads. The bytes are forwarded as they arrived.
 
 ---
 
@@ -703,7 +805,9 @@ Each top-level tool argument becomes a `meta["arg_<key>"]` entry,
 redacted via `pkg/notify.DefaultRedactor`; `command` is redacted the
 same way. `stream` is present only for streaming responses, and
 `approval_id` is added when the request carried
-`X-Vanzik-Approval-ID`.
+`X-Vanzik-Approval-ID`. `args_digest` is a keyed digest of the tool
+name and the unredacted arguments, which binds an approval to them
+(§ 11.3).
 
 For an unmapped scope: `request.scope = "unmapped"`,
 `request.command = "<tool_name>"`, and the arguments are the same
@@ -875,9 +979,18 @@ resume:
 
 The server's replay checks still apply: the id unlocks only the action
 that was approved (same agent, scope, command, path, domain, URL and
-action), only once, and only within the approval-validity window.
-Anything else in the retried response is evaluated fresh, so a
-different command is paused or denied as usual. Without the header a
+action, and the same tool arguments), only once, and only within the
+approval-validity window. The arguments are compared through
+`meta.args_digest`, a keyed digest of the tool name and the full,
+unredacted arguments the proxy adds to every check. Key order and
+whitespace don't change it, so the model can re-serialise the call;
+any other change does, including a password the audit entry shows as
+`[REDACTED]`. With `--api-key` the key derives from it, so an approval
+survives a proxy restart and works through any proxy sharing the key.
+Without one the key is random per process, and a retry after a restart
+asks for approval again. Anything else in the retried response is
+evaluated fresh, so a different command is paused or denied as usual.
+Without the header a
 retry gets a new `REQUIRE_APPROVAL` with a new id. The proxy reads the
 header for `/v1/check` only and does not forward it upstream. (The MCP
 Gateway carries the same id in `_meta.dev.vanzik/approval_id`; see

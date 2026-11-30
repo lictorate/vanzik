@@ -181,7 +181,7 @@ Sequence:
      "id": 1,
      "result": {
        "protocolVersion": "2025-11-25",
-       "serverInfo": { "name": "vanzik-mcp-gateway", "version": "2.0.0" },
+       "serverInfo": { "name": "vanzik-mcp-gateway", "version": "2.1.0" },
        "capabilities": {
          "tools": { "listChanged": true }
        }
@@ -320,6 +320,36 @@ The forwarded action proceeds **only if every check returns ALLOW**. If
 any denies, the call denies. If any requires approval, the call
 requires approval, with the first approval to fire.
 
+The argument names each mapped scope reads are listed in
+[`POLICY_REFERENCE.md`](POLICY_REFERENCE.md#field-projection-per-mapped-scope),
+in the order they're tried; the LLM API Proxy reads the same ones.
+
+**One argument per field is checked.** The mapped check carries one
+path, one URL, one command: the first non-empty name in that list wins,
+and the other arguments aren't checked. So the command comes from
+`command` / `cmd` / `script` / `code` before the tool name plus `args`,
+and the domain comes from the `url` / `uri` / `endpoint` / `target_url`
+host before any `domain` / `host` / `hostname` argument. A filesystem
+call that carries both a path-like name (`path`, `file_path`,
+`notebook_path`, `filepath`, `target`, `target_path`, `filename`,
+`file`) and a destination or source (`destination`, `src`, `dst`) is
+checked on the path-like name only. Of a destination and a source,
+`destination` is checked before `src`, and `src` before `dst`. Only a
+`paths` array is checked entry by entry.
+
+**Conflicting aliases are denied.** Several names can feed one field
+(`command` / `cmd` / `script` / `code`, say). If a mapped call sets two
+of them to different non-empty strings, such as
+`{"command": "ls", "cmd": "rm -rf /"}`, the check would see one while
+the tool may read the other, so the gateway denies the call with rule
+`deny:gateway:conflicting_argument_alias` before either check, whatever
+`--fail-mode` says. The rule and reason name the conflicting keys, not
+their values. The denial is recorded through `POST /v1/audit`, and the
+entry's request carries the arguments like any other gateway entry;
+give the gateway `--api-key` when the central server is keyed, or the
+record is refused and only logged. A move's `src` and `dst` are
+different fields and may differ.
+
 #### 4.4.1 Why dual-check
 
 Operators write existing scope rules:
@@ -345,9 +375,11 @@ duplication.
 
 #### 4.4.2 Cost: two Engine.Check calls per tool call
 
-In a microbenchmark, one `Engine.Check` runs ~5–15 µs on a
-small policy. Two is still ≤ 30 µs — well below the network round-trip
-to a downstream MCP server. The cost is acceptable.
+In the micro-benchmark baseline in [`SLO.md`](SLO.md#baseline-captured-on-v050--still-the-recorded-floor)
+(AMD Ryzen 7 5800X), one `Engine.Check` averaged ≈ 285 ns on the allow
+path and ≈ 216 ns on a deny after 100 allow rules. A second check adds
+about that much, well below the network round-trip to a downstream MCP
+server. The cost is acceptable.
 
 #### 4.4.3 Configurable, but on by default
 
@@ -525,9 +557,9 @@ entries:
 ```
 
 Both entries carry the same meta: `namespace`, `tool_name`, `transport`,
-`gateway_connection`, `approval_id` (on a retry that carries one) and one
-`arg_<key>` per tool argument. A string argument is stored as is; any
-other value is JSON-encoded. Only the mapped entry has `path`, `url`,
+`gateway_connection`, `approval_id` (on a retry that carries one),
+`args_digest` (§ 6.2) and one `arg_<key>` per tool argument. A string
+argument is stored as is; any other value is JSON-encoded. Only the mapped entry has `path`, `url`,
 `domain` or `action`, projected from the arguments (§ 4.4).
 
 The `arg_<key>` values are **redacted** by the central server before the
@@ -537,6 +569,10 @@ entry is written (`vanzik serve --audit-redact`, on by default), through
 keys, GitHub tokens, Slack tokens, `key=value` secret patterns,
 `sk-…` and Google API keys, JWTs, PEM private keys and
 `Authorization` / `x-api-key` header values are scrubbed.
+Those patterns match `key=value`, not a bare value, so the gateway
+itself sends an argument whose name contains `password`, `token`,
+`secret`, `api_key`, `apikey` or `auth` as `[REDACTED]`, as the LLM API
+Proxy does. The `args_digest` is taken from the real values.
 
 `session_id` comes from the MCP client's name (`mcp-gateway:<name>`), so
 two hosts running the same client share a session, and its
@@ -617,6 +653,20 @@ central server owns the truth:
      to normal policy evaluation. An attacker who guesses an id
      gains nothing; an honest caller with a stale id gets correct
      enforcement.
+   - **a different call** → falls through to normal policy
+     evaluation, which asks for a new approval where the policy
+     requires one. The id covers only the call that was approved:
+     the same agent, scope, tool and projected fields, and the same
+     arguments. The gateway sends `meta.args_digest`, a keyed digest
+     of the tool name and the arguments it forwards upstream, and
+     the server honours the id only for a retry with the same
+     digest. Key order doesn't change it; any argument value does,
+     including one the audit entry shows redacted.
+
+The digest key derives from `--api-key`, so an approval survives a
+gateway restart and works through any gateway sharing the key.
+Without `--api-key` the key is random per process, and a retry after a
+restart asks for approval again.
 
 The gateway never queries `/v1/status/{id}` directly on the retry —
 that endpoint is reserved for the polling SDK clients. The dual-check
@@ -636,7 +686,8 @@ The gateway is single-process per MCP host, but the central
 in-process call-signature on the gateway, we'd drop the mapping every
 time the gateway restarted. Echoing the id through `_meta` is
 restart-safe and doesn't require synchronisation across multiple
-gateway instances behind a load balancer.
+gateway instances behind a load balancer, as long as they share
+`--api-key` (the `args_digest` key derives from it; § 6.2).
 
 ---
 
@@ -775,8 +826,9 @@ gateway can translate `requestId` on the way out; it is not implemented.
   request. Notifications expect `202 Accepted`.
 - Treats HTTP 404 to a request that carried a session id as an expired
   session: it starts a new session from the cached `initialize` and
-  retries the request once. A 404 means the server did not process the
-  message, so the retry cannot run a tool call twice. If the new session
+  retries the request once. A compliant server answers 404 only to a
+  message it did not process; a non-compliant one may have run the call
+  before answering, and the retry then runs it twice. If the new session
   cannot be started, the upstream is degraded (§ 7).
 - Opens the optional GET stream for notifications sent outside any
   request; a `405` turns it off.
@@ -823,6 +875,13 @@ a full session against a stub MCP server built from
   stream before the response, that call fails; the host can retry it.
 - **The older HTTP+SSE transport** (protocol `2024-11-05`, separate SSE
   and POST endpoints). `--upstream-http` speaks Streamable HTTP only.
+- **Upstream notifications are coalesced.** Each upstream delivers its
+  notifications to the host one at a time, drops a method that is
+  already waiting for delivery, and holds at most 16 distinct methods.
+  A server that floods `notifications/tools/list_changed` therefore
+  costs the host one re-pull, not one per message. The bridge forwards
+  only `tools/list_changed`, a "re-pull the list" hint, so no
+  information is lost.
 - Per-upstream rate limiting. The central server's rate limiter
   applies, but a misbehaving downstream that floods on `tools/list`
   will be felt.

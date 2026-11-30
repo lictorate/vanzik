@@ -15,7 +15,6 @@ import (
 	"log"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync/atomic"
 
 	"lictorate.com/vanzik/v2/pkg/internal/gateclient"
@@ -73,18 +72,22 @@ type HTTPPolicyClient struct {
 	// denials made while the central server is unreachable. nil (the
 	// other fail modes, or --fail-audit-log "") records nothing.
 	fallback *gateclient.FallbackAuditWriter
+
+	// argsDigestKey keys meta["args_digest"] (gateclient.NewArgsDigestKey).
+	argsDigestKey [32]byte
 }
 
 // NewHTTPPolicyClient builds a gate client from cfg and an initial
 // policy. The caller should call SetPolicy on every policy reload.
 func NewHTTPPolicyClient(cfg *Config, pol *policy.Policy) *HTTPPolicyClient {
 	c := &HTTPPolicyClient{
-		GuardURL:   cfg.GuardURL,
-		APIKey:     cfg.APIKey,
-		TenantID:   cfg.TenantID,
-		FailMode:   cfg.FailMode,
-		HTTPClient: &http.Client{Timeout: DefaultGuardHTTPTimeout},
-		redactor:   notify.DefaultRedactor(),
+		GuardURL:      cfg.GuardURL,
+		APIKey:        cfg.APIKey,
+		TenantID:      cfg.TenantID,
+		FailMode:      cfg.FailMode,
+		HTTPClient:    &http.Client{Timeout: DefaultGuardHTTPTimeout},
+		redactor:      notify.DefaultRedactor(),
+		argsDigestKey: gateclient.NewArgsDigestKey(cfg.APIKey),
 	}
 	if cfg.FailMode == "fail-closed-with-audit" {
 		c.fallback = gateclient.NewFallbackAuditWriter(cfg.FailAuditLog)
@@ -121,6 +124,16 @@ func (c *HTTPPolicyClient) Check(ctx context.Context, req *ToolCallCheck) (Decis
 
 	scope := c.MapScope(req.ToolName)
 
+	// Two alias keys with different values: the check would see one and
+	// the tool may read the other. Decided here, before /v1/check, with a
+	// nil error so --fail-mode allow cannot turn it into an ALLOW. The
+	// engine never sees it, so it is recorded through the forced-audit path.
+	if conflict, ok := gateclient.FindArgConflict(req.Arguments, scope); ok {
+		d := Decision{Allow: false, Reason: conflict.Reason(), Rule: "deny:llm_api_proxy:conflicting_argument_alias"}
+		c.RecordForcedAudit(ctx, req, d)
+		return d, nil
+	}
+
 	ar := policy.ActionRequest{
 		SchemaVersion:   "v1",
 		Scope:           scope,
@@ -132,7 +145,7 @@ func (c *HTTPPolicyClient) Check(ctx context.Context, req *ToolCallCheck) (Decis
 		Domain:          projectDomain(scope, req.Arguments),
 		URL:             projectURL(scope, req.Arguments),
 		ApprovalID:      req.ApprovalID,
-		Meta:            buildLLMMeta(req, scope, c.redactor),
+		Meta:            buildLLMMeta(req, scope, c.redactor, c.argsDigestKey[:]),
 	}
 	if scope == "filesystem" {
 		ar.Action = gateclient.InferFilesystemAction(req.ToolName)
@@ -175,7 +188,7 @@ func (c *HTTPPolicyClient) RecordForcedAudit(ctx context.Context, req *ToolCallC
 		Domain:          projectDomain(scope, req.Arguments),
 		URL:             projectURL(scope, req.Arguments),
 		ApprovalID:      req.ApprovalID,
-		Meta:            buildLLMMeta(req, scope, c.redactor),
+		Meta:            buildLLMMeta(req, scope, c.redactor, c.argsDigestKey[:]),
 	}
 	if scope == "filesystem" {
 		ar.Action = gateclient.InferFilesystemAction(req.ToolName)
@@ -207,7 +220,7 @@ func (c *HTTPPolicyClient) RecordForcedAudit(ctx context.Context, req *ToolCallC
 
 // buildLLMMeta builds the /v1/check meta map, with argument values
 // redacted so secrets don't reach the audit log.
-func buildLLMMeta(req *ToolCallCheck, scope string, red *notify.Redactor) map[string]string {
+func buildLLMMeta(req *ToolCallCheck, scope string, red *notify.Redactor, digestKey []byte) map[string]string {
 	out := map[string]string{
 		"transport":    "llm_api_proxy",
 		"provider":     req.Provider,
@@ -227,23 +240,20 @@ func buildLLMMeta(req *ToolCallCheck, scope string, red *notify.Redactor) map[st
 	for k, v := range projectMetaArgs(req.Arguments, red) {
 		out["arg_"+k] = v
 	}
+	// Taken from the unredacted bytes the client will execute, so an
+	// approval doesn't carry over to arguments the projection hides.
+	out[gateclient.MetaArgsDigestKey] = gateclient.ArgsDigest(digestKey, req.ToolName, req.RawArguments)
 	return out
 }
 
-// projectPath returns the first path-like argument for filesystem
-// scope, else "".
+// projectPath returns the filesystem scope's first non-empty path,
+// source or destination argument, in the shared table's key order,
+// else "".
 func projectPath(scope string, args map[string]interface{}) string {
 	if scope != "filesystem" {
 		return ""
 	}
-	for _, k := range []string{"path", "file_path", "notebook_path", "filepath", "target", "target_path", "filename", "file", "destination", "src", "dst"} {
-		if v, ok := args[k]; ok {
-			if s, ok := v.(string); ok && s != "" {
-				return s
-			}
-		}
-	}
-	return ""
+	return gateclient.ScopeArg(args, scope, gateclient.ArgPath, gateclient.ArgSource, gateclient.ArgDestination)
 }
 
 // projectURL returns the first URL-like argument for network and
@@ -252,14 +262,7 @@ func projectURL(scope string, args map[string]interface{}) string {
 	if scope != "network" && scope != "browser" {
 		return ""
 	}
-	for _, k := range []string{"url", "uri", "endpoint", "target_url"} {
-		if v, ok := args[k]; ok {
-			if s, ok := v.(string); ok && s != "" {
-				return s
-			}
-		}
-	}
-	return ""
+	return gateclient.ScopeArg(args, scope, gateclient.ArgURL)
 }
 
 // projectDomain extracts a domain from a URL-like arg, or returns the
@@ -271,14 +274,7 @@ func projectDomain(scope string, args map[string]interface{}) string {
 	}
 	rawURL := projectURL(scope, args)
 	if rawURL == "" {
-		for _, k := range []string{"domain", "host", "hostname"} {
-			if v, ok := args[k]; ok {
-				if s, ok := v.(string); ok && s != "" {
-					return s
-				}
-			}
-		}
-		return ""
+		return gateclient.ScopeArg(args, scope, gateclient.ArgDomain)
 	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -302,11 +298,11 @@ func projectDomain(scope string, args map[string]interface{}) string {
 func formatLLMCommand(req *ToolCallCheck, scope string, red *notify.Redactor) string {
 	switch scope {
 	case "shell":
-		if cmd := gateclient.FirstStringArg(req.Arguments, "command", "cmd", "script", "code"); cmd != "" {
+		if cmd := gateclient.ScopeArg(req.Arguments, scope, gateclient.ArgCommand); cmd != "" {
 			return redactSingle(red, cmd)
 		}
 		// Tool name + args, so rules on a wrapper tool still fire.
-		if argStr := gateclient.FirstStringArg(req.Arguments, "args"); argStr != "" {
+		if argStr := gateclient.ScopeArg(req.Arguments, scope, gateclient.ArgArgs); argStr != "" {
 			return redactSingle(red, req.ToolName+" "+argStr)
 		}
 		return req.ToolName
@@ -327,7 +323,7 @@ func formatLLMCommand(req *ToolCallCheck, scope string, red *notify.Redactor) st
 
 	case "data":
 		// The submitted value, so data rules can match on it.
-		if v := gateclient.FirstStringArg(req.Arguments, "value", "content", "text", "data"); v != "" {
+		if v := gateclient.ScopeArg(req.Arguments, scope, gateclient.ArgValue); v != "" {
 			return redactSingle(red, v)
 		}
 		return req.ToolName
@@ -363,23 +359,12 @@ func projectMetaArgs(args map[string]interface{}, red *notify.Redactor) map[stri
 		}
 		// DefaultRedactor matches `key=value`, not a bare value, so
 		// secret-named keys are redacted by name.
-		if isSecretKeyName(k) {
+		if gateclient.IsSecretKeyName(k) {
 			s = "[REDACTED]"
 		}
 		out[k] = s
 	}
 	return out
-}
-
-// isSecretKeyName reports whether an argument name implies a secret.
-func isSecretKeyName(k string) bool {
-	lk := strings.ToLower(k)
-	for _, needle := range []string{"password", "token", "secret", "api_key", "apikey", "auth"} {
-		if strings.Contains(lk, needle) {
-			return true
-		}
-	}
-	return false
 }
 
 // redactSingle redacts one string by wrapping it in a notify.Event, the
