@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [2.1.0] — unreleased
+## [2.1.0] — 2026-11-30
 
 > **A security release.** A review of how the firewall and the client SDKs read the same bytes found several ways a tool call could reach an agent without being checked, or be approved with one set of arguments and run with another. 2.1.0 closes them. It also hardens the keyless control plane, binds approvals to their exact arguments, tightens the bundled agent policies, and makes coding-agent hooks block by default in setup.
 >
