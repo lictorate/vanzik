@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [2.1.1] — unreleased
+
+> **A security and reliability patch.** Policy edits that 2.1.0 could miss now take effect, a multi-tenant server crash is fixed, and dependencies with known advisories are updated in the binaries, the container image and the SDKs.
+>
+> **No field, route, flag, subcommand or schema version was added, removed or renamed.** The Python `browser-use` extra is a downgrade for anyone on browser-use 0.12 or 0.13. Read [`docs/COMPATIBILITY.md` § Security fixes in 2.1.1](docs/COMPATIBILITY.md#security-fixes-in-211) before you upgrade.
+
 ### Security
 
 - **Go standard library advisories (Go 1.26.12).** GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051 and GO-2026-7052 (`net/http`, `net/http/httputil`, `mime/multipart`), which govulncheck reports reachable on Go 1.26.11. The module's minimum Go version, the builder image and CI now use Go 1.26.12.
