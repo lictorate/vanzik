@@ -47,7 +47,7 @@ import (
 // Versions are injected at link time via -ldflags. Defaults are used
 // for `go run ./cmd/vanzik-mcp-gateway` and `go test`.
 var (
-	version = "2.1.0"
+	version = "2.1.1"
 	commit  = "dev"
 )
 

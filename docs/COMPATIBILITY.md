@@ -34,9 +34,10 @@ names.
 
 ## Security fixes in 2.1.1
 
-2.1.1 is a dependency and toolchain security release. No frozen surface
-changed: no field, route, flag, subcommand, schema version, audit format or
-database schema was added, removed or renamed.
+2.1.1 is a security release: it fixes policy reloading and updates
+dependencies and the toolchain. No frozen surface changed: no field, route,
+flag, subcommand, schema version, audit format or database schema was added,
+removed or renamed.
 
 - Building or importing the Go module needs Go 1.26.12 or later.
 - The runtime image upgrades every installed Alpine 3.22 package when that

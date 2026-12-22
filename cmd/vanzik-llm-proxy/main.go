@@ -45,7 +45,7 @@ import (
 
 // Set at link time via -ldflags.
 var (
-	version = "2.1.0"
+	version = "2.1.1"
 	commit  = "dev"
 )
 
