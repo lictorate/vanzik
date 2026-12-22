@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [2.1.1] — unreleased
+## [2.1.1] — 2026-12-22
 
 > **A security and reliability patch.** Policy edits that 2.1.0 could miss now take effect, a multi-tenant server crash is fixed, and dependencies with known advisories are updated in the binaries, the container image and the SDKs.
 >
