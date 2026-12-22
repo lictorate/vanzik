@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -87,6 +88,209 @@ func (f *fakeSource) getCount(tenant string) int {
 
 func shellAllow(name, pattern string) []byte {
 	return []byte("version: \"1\"\nname: \"" + name + "\"\nrules:\n  - scope: shell\n    allow:\n      - pattern: \"" + pattern + "\"\n")
+}
+
+// hookSource calls onLoad after each policy read and before the caller sees
+// the result, so a test can act while a load is in flight.
+type hookSource struct {
+	*fakeSource
+	onLoad func(tenantID string)
+}
+
+func (s *hookSource) GetPolicyYAML(ctx context.Context, tenantID string) ([]byte, bool, error) {
+	raw, ok, err := s.fakeSource.GetPolicyYAML(ctx, tenantID)
+	if s.onLoad != nil {
+		s.onLoad(tenantID)
+	}
+	return raw, ok, err
+}
+
+// remove deletes one tenant's stored policy under the source lock.
+func (f *fakeSource) remove(tenant string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.policies, tenant)
+}
+
+var malformedPolicy = []byte("not: valid: policy: missing version")
+
+// TestMultiTenantProvider_RefreshOverlapsLookup: a Refresh that completes
+// while a lookup is reading the store wins over what that lookup read.
+func TestMultiTenantProvider_RefreshOverlapsLookup(t *testing.T) {
+	storeDown := errors.New("store down")
+	for _, tc := range []struct {
+		name   string
+		before []byte                // what the lookup reads; nil: no stored policy
+		change func(src *fakeSource) // made before the overlapping Refresh
+		after  func(src *fakeSource) // made after it
+		want   string                // policy name; "" when wantErr is set
+		absent bool                  // want ErrTenantNotFound
+		reads  int                   // store reads: lookup, Refresh, second read
+	}{
+		{name: "policy replaced", before: shellAllow("old", "ls *"),
+			change: func(src *fakeSource) { src.set("acme", shellAllow("new", "ls *")) }, want: "new", reads: 2},
+		{name: "malformed policy repaired", before: malformedPolicy,
+			change: func(src *fakeSource) { src.set("acme", shellAllow("new", "ls *")) }, want: "new", reads: 2},
+		{name: "tenant created", before: nil,
+			change: func(src *fakeSource) { src.set("acme", shellAllow("new", "ls *")) }, want: "new", reads: 2},
+		{name: "tenant removed", before: shellAllow("old", "ls *"),
+			change: func(src *fakeSource) { src.remove("acme") }, absent: true, reads: 2},
+		{name: "tenant removed, then created again", before: shellAllow("old", "ls *"),
+			change: func(src *fakeSource) { src.remove("acme") },
+			after:  func(src *fakeSource) { src.set("acme", shellAllow("new", "ls *")) }, want: "new", reads: 2},
+		{name: "policy became malformed", before: shellAllow("old", "ls *"),
+			change: func(src *fakeSource) { src.set("acme", malformedPolicy) }, reads: 3},
+		{name: "store failed", before: shellAllow("old", "ls *"),
+			change: func(src *fakeSource) { src.failLoad("acme", storeDown) }, reads: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &hookSource{fakeSource: &fakeSource{policies: map[string][]byte{}}}
+			p, err := NewMultiTenantProvider(NewStaticPolicyProvider(&Policy{Version: "1", Name: "local"}), src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.Close()
+
+			if tc.before != nil {
+				src.set("acme", tc.before)
+			}
+			src.onLoad = func(string) {
+				src.onLoad = nil
+				tc.change(src.fakeSource)
+				_ = p.Refresh(context.Background()) // reports the malformed and store-down cases
+				if tc.after != nil {
+					tc.after(src.fakeSource)
+				}
+			}
+			pol, err := p.Get("acme")
+			switch {
+			case tc.want != "":
+				if err != nil || pol.Name != tc.want {
+					t.Fatalf("Get = %v, %v; want %q", pol, err, tc.want)
+				}
+			case err == nil:
+				t.Fatalf("Get served %q; the refreshed state has no such policy", pol.Name)
+			case errors.Is(err, ErrTenantNotFound) != tc.absent:
+				t.Fatalf("Get err = %v, want ErrTenantNotFound: %v", err, tc.absent)
+			}
+			if got := src.getCount("acme"); got != tc.reads {
+				t.Errorf("store reads = %d, want %d", got, tc.reads)
+			}
+			next, nextErr := p.Get("acme")
+			if (nextErr == nil) != (err == nil) || (err == nil && next.Name != pol.Name) {
+				t.Errorf("next Get = %v, %v; want the same answer as %v, %v", next, nextErr, pol, err)
+			}
+		})
+	}
+}
+
+// TestMultiTenantProvider_LookupReadsAreBounded: a Refresh that completes
+// during every read cannot keep a lookup going. It gives up and denies.
+func TestMultiTenantProvider_LookupReadsAreBounded(t *testing.T) {
+	src := &hookSource{fakeSource: &fakeSource{policies: map[string][]byte{}}}
+	p, err := NewMultiTenantProvider(NewStaticPolicyProvider(&Policy{Version: "1", Name: "local"}), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+
+	src.onLoad = func(string) {
+		src.remove("acme")
+		if err := p.Refresh(context.Background()); err != nil {
+			t.Error(err)
+		}
+		src.set("acme", shellAllow("acme", "ls *"))
+	}
+	src.set("acme", shellAllow("acme", "ls *"))
+	if pol, err := p.Get("acme"); !errors.Is(err, ErrTenantNotFound) {
+		t.Errorf("Get = %v, %v; want ErrTenantNotFound", pol, err)
+	}
+	if got := src.getCount("acme"); got != 2 {
+		t.Errorf("store reads = %d, want 2", got)
+	}
+	src.onLoad = nil
+	if pol, err := p.Get("acme"); err != nil || pol.Name != "acme" {
+		t.Errorf("Get once refreshes stop = %v, %v; want acme", pol, err)
+	}
+}
+
+// readOnlySource is a PolicySource nothing writes to while it is in use, so it
+// needs no lock. fakeSource's mutex would order the goroutines that share it,
+// and the race detector would then miss accesses the provider leaves unordered.
+type readOnlySource struct {
+	listed   []string
+	policies map[string][]byte
+	onList   func()
+}
+
+func (s *readOnlySource) ListPolicyTenants(context.Context) ([]string, error) {
+	if s.onList != nil {
+		s.onList()
+	}
+	return s.listed, nil
+}
+
+func (s *readOnlySource) GetPolicyYAML(_ context.Context, tenantID string) ([]byte, bool, error) {
+	runtime.Gosched() // a real store read lets other goroutines run
+	raw, ok := s.policies[tenantID]
+	return raw, ok, nil
+}
+
+// TestMultiTenantProvider_LazyLoadDuringFailingRefresh: a Refresh looks up the
+// last good policies of failing tenants while lookups add new tenants to the
+// cache. Run with -race, which reports it if the two are not synchronized.
+func TestMultiTenantProvider_LazyLoadDuringFailingRefresh(t *testing.T) {
+	const tenants, lookups = 200, 4
+	good := &readOnlySource{policies: map[string][]byte{}}
+	src := &readOnlySource{policies: map[string][]byte{}}
+	for i := range tenants {
+		id := fmt.Sprintf("failing-%d", i)
+		good.listed = append(good.listed, id)
+		good.policies[id] = shellAllow(id, "ls *")
+		src.policies[id] = malformedPolicy
+	}
+	src.listed = good.listed
+	for i := range tenants { // stored after the refresh listed the tenants
+		id := fmt.Sprintf("late-%d", i)
+		src.policies[id] = shellAllow(id, "ls *")
+	}
+
+	p, err := NewMultiTenantProvider(NewStaticPolicyProvider(&Policy{Version: "1", Name: "local"}), good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	p.source = src
+
+	wantPolicy := func(id string) {
+		if pol, err := p.Get(id); err != nil || pol.Name != id {
+			t.Errorf("Get(%s) = %v, %v; want its own policy", id, pol, err)
+		}
+	}
+	// The lookups start when the refresh does. Nothing orders them after that.
+	refreshing := make(chan struct{})
+	src.onList = func() { close(refreshing) }
+	var wg sync.WaitGroup
+	for n := range lookups {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-refreshing
+			for i := n; i < tenants; i += lookups {
+				wantPolicy(fmt.Sprintf("late-%d", i))
+				wantPolicy(fmt.Sprintf("failing-%d", i))
+			}
+		}()
+	}
+	if err := p.Refresh(context.Background()); err == nil {
+		t.Error("Refresh must report the malformed tenants")
+	}
+	wg.Wait()
+
+	for i := range tenants {
+		wantPolicy(fmt.Sprintf("late-%d", i))
+		wantPolicy(fmt.Sprintf("failing-%d", i))
+	}
 }
 
 func TestMultiTenantProvider_GetAndRefresh(t *testing.T) {

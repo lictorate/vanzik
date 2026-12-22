@@ -38,6 +38,7 @@ import (
 	"syscall"
 
 	"lictorate.com/vanzik/v2/cmd/internal/buildinfo"
+	"lictorate.com/vanzik/v2/internal/policywatch"
 	"lictorate.com/vanzik/v2/pkg/llmproxy"
 	"lictorate.com/vanzik/v2/pkg/policy"
 )
@@ -102,18 +103,12 @@ func main() {
 		}
 		defer provider.Close()
 
-		pol, perr := provider.Get(cfg.TenantID)
-		if perr != nil {
-			fmt.Fprintf(os.Stderr, "vanzik-llm-proxy: policy get for tenant %q: %v\n", cfg.TenantID, perr)
-			os.Exit(1)
-		}
+		gate = llmproxy.NewHTTPPolicyClient(cfg, nil)
 
-		gate = llmproxy.NewHTTPPolicyClient(cfg, pol)
-
-		// Hot-reload the tool_scope_map on YAML edits.
-		stop, werr := provider.Watch(cfg.TenantID, gate.SetPolicy)
+		// Sets the policy now, and again on every edit of the YAML.
+		stop, werr := policywatch.Follow(provider, cfg.TenantID, gate.SetPolicy)
 		if werr != nil {
-			fmt.Fprintf(os.Stderr, "vanzik-llm-proxy: policy watch: %v\n", werr)
+			fmt.Fprintf(os.Stderr, "vanzik-llm-proxy: %v\n", werr)
 			os.Exit(1)
 		}
 		stopWatch = stop

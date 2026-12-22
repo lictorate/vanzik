@@ -39,6 +39,7 @@ import (
 	"syscall"
 
 	"lictorate.com/vanzik/v2/cmd/internal/buildinfo"
+	"lictorate.com/vanzik/v2/internal/policywatch"
 	"lictorate.com/vanzik/v2/pkg/mcpgw"
 	"lictorate.com/vanzik/v2/pkg/policy"
 )
@@ -113,24 +114,15 @@ func main() {
 		}
 		defer provider.Close()
 
-		pol, err := provider.Get(cfg.TenantID)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "vanzik-mcp-gateway: policy get for tenant %q: %v\n", cfg.TenantID, err)
-			os.Exit(1)
-		}
-
-		gate := mcpgw.NewHTTPPolicyClient(cfg, pol)
+		gate := mcpgw.NewHTTPPolicyClient(cfg, nil)
 		bridge.PolicyCheck = gate.Check
 
-		// Hot-reload: when the operator edits the YAML, the gate's
-		// cached snapshot is replaced atomically so subsequent
-		// dual-check resolutions see the new tool_scope_map without
+		// Sets the gate's policy now, and again on every edit of the YAML,
+		// so dual-check resolutions see the new tool_scope_map without
 		// restarting the gateway.
-		stop, err := provider.Watch(cfg.TenantID, func(newPol *policy.Policy) {
-			gate.SetPolicy(newPol)
-		})
+		stop, err := policywatch.Follow(provider, cfg.TenantID, gate.SetPolicy)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "vanzik-mcp-gateway: policy watch: %v\n", err)
+			fmt.Fprintf(os.Stderr, "vanzik-mcp-gateway: %v\n", err)
 			os.Exit(1)
 		}
 		stopWatch = stop

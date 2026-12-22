@@ -100,13 +100,6 @@ func TestFilePolicyProvider_Watch_FiresOnChange(t *testing.T) {
 	}
 	defer stop()
 
-	// Bump the file mtime forward so the watcher's "newer modtime"
-	// guard fires. fsnotify Write events also count, but on filesystems
-	// where mtime granularity is 1s, two writes inside the same second
-	// would otherwise race. Sleep through one second + buffer; the
-	// watcher polls at DefaultPollInterval=2s, so the upper bound is
-	// ~3s for the polling fallback path.
-	time.Sleep(1100 * time.Millisecond)
 	writeMinimalPolicy(t, path, "v2")
 
 	select {
@@ -343,8 +336,7 @@ func TestFilePolicyProvider_WatchCallbackPanicDoesNotKillWatcher(t *testing.T) {
 	writeMinimalPolicy(t, path, "v2")
 
 	// Wait for the first call to land before triggering the second so
-	// we don't accidentally collapse the two events into one mtime tick
-	// on coarse-resolution filesystems.
+	// we don't accidentally collapse the two saves into one reload.
 	deadline := time.Now().Add(5 * time.Second)
 	for calls.Load() < 1 && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)

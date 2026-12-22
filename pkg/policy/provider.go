@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
@@ -92,7 +93,7 @@ func validatePolicyBytes(data []byte) error {
 // synonym).
 //
 // Hot-reload is delegated to FileWatcher (pkg/policy/watcher.go), which
-// prefers fsnotify and falls back to ModTime polling. On a successful
+// prefers fsnotify and falls back to polling. On a successful
 // reload the provider swaps its cached *Policy and fans the new pointer
 // out to every Watch() callback registered with this provider.
 type FilePolicyProvider struct {
@@ -112,7 +113,11 @@ type FilePolicyProvider struct {
 // error so operators see a missing or malformed file at boot rather than
 // at the first Check call.
 func NewFilePolicyProvider(path string) (*FilePolicyProvider, error) {
-	pol, err := LoadFromFile(path)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("loading initial policy from %s: reading policy file: %w", path, err)
+	}
+	pol, err := parsePolicyBytes(data)
 	if err != nil {
 		return nil, fmt.Errorf("loading initial policy from %s: %w", path, err)
 	}
@@ -121,14 +126,9 @@ func NewFilePolicyProvider(path string) (*FilePolicyProvider, error) {
 		pol:       pol,
 		callbacks: make(map[uint64]func(*Policy)),
 	}
-	w, err := WatchFile(path, p.onPolicyChange)
-	if err != nil {
-		// The file existed long enough for LoadFromFile to succeed; if
-		// WatchFile cannot Stat it the disk is in an unstable state.
-		// Surface the error rather than silently disabling hot-reload.
-		return nil, fmt.Errorf("starting policy watcher on %s: %w", path, err)
-	}
-	p.watcher = w
+	// The watcher compares against the bytes parsed here, not a second read,
+	// so an edit that lands in between still reloads.
+	p.watcher = watchFileFrom(path, data, p.onPolicyChange)
 	return p, nil
 }
 

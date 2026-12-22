@@ -40,7 +40,7 @@ type MultiTenantProvider struct {
 	// since the last Refresh, so a repeated lookup of an unregistered tenant
 	// does not read the store again. Guarded by mu, bounded by
 	// maxUnknownTenants, and emptied by every Refresh. gen counts Refreshes so
-	// a store read that raced a Refresh is not cached into the new generation.
+	// a store read that raced a Refresh is neither cached nor served.
 	// Only used while auto-refresh runs (negative): without a periodic Refresh
 	// a cached miss would hide a tenant added later until restart.
 	unknown  map[string]struct{}
@@ -88,12 +88,6 @@ func (p *MultiTenantProvider) Refresh(ctx context.Context) error {
 		return fmt.Errorf("policy: list tenants: %w", err)
 	}
 
-	// Snapshot the current cache so a failing tenant can retain its last-good
-	// policy instead of vanishing from the swapped-in map.
-	p.mu.RLock()
-	prev := p.cache
-	p.mu.RUnlock()
-
 	fresh := make(map[string]*Policy, len(tenants))
 	var errs []error
 	for _, t := range tenants {
@@ -103,9 +97,7 @@ func (p *MultiTenantProvider) Refresh(ctx context.Context) error {
 		raw, ok, err := p.source.GetPolicyYAML(ctx, t)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("policy: load tenant %q: %w", t, err))
-			if old, had := prev[t]; had {
-				fresh[t] = old
-			}
+			p.keepLastGood(fresh, t)
 			continue
 		}
 		if !ok {
@@ -114,9 +106,7 @@ func (p *MultiTenantProvider) Refresh(ctx context.Context) error {
 		pol, err := parsePolicyBytes(raw)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("policy: tenant %q: %w", t, err))
-			if old, had := prev[t]; had {
-				fresh[t] = old
-			}
+			p.keepLastGood(fresh, t)
 			continue
 		}
 		fresh[t] = pol
@@ -129,6 +119,17 @@ func (p *MultiTenantProvider) Refresh(ctx context.Context) error {
 	p.mu.Unlock()
 	p.lastRefresh.Store(time.Now().UnixNano())
 	return errors.Join(errs...)
+}
+
+// keepLastGood copies a failing tenant's cached policy, if it has one, into
+// fresh so the tenant does not vanish from the swapped-in map. It takes the
+// lock because Get adds entries to the current map while a Refresh runs.
+func (p *MultiTenantProvider) keepLastGood(fresh map[string]*Policy, tenantID string) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if old, had := p.cache[tenantID]; had {
+		fresh[tenantID] = old
+	}
 }
 
 // LastRefresh reports when the last Refresh completed, or the zero time if
@@ -220,53 +221,81 @@ func (p *MultiTenantProvider) stopAutoRefresh() {
 // read per id and never unbounded memory.
 const maxUnknownTenants = 10000
 
+// maxLookupReads bounds the store reads of one Get. The second read happens
+// only when a Refresh completed during the first and left the tenant out.
+const maxLookupReads = 2
+
 // Get returns the policy for tenantID. Local goes to the base provider; other
 // tenants are served from the in-memory cache. A cache miss (a tenant added
-// after the last Refresh) lazily loads it once — the only path that touches the
+// after the last Refresh) lazily loads it — the only path that touches the
 // store, and never for an already-known tenant. With auto-refresh running, an
 // id the store does not have is remembered until the next Refresh, so an
 // unknown tenant costs at most one store read per refresh interval.
+//
+// A Refresh that completes during that load takes precedence over it: its
+// policy is returned if it has one, and otherwise the store is read once more,
+// since the tenant was either removed or created after the Refresh listed it.
+// If another Refresh leaves it out again, Get reports it as not found.
 func (p *MultiTenantProvider) Get(tenantID string) (*Policy, error) {
 	if tenantID == "" || tenantID == LocalTenantID {
 		return p.base.Get(tenantID)
 	}
-	p.mu.RLock()
-	pol, ok := p.cache[tenantID]
-	_, absent := p.unknown[tenantID]
-	gen := p.gen
-	p.mu.RUnlock()
-	if ok {
-		return pol, nil
+	for range maxLookupReads {
+		p.mu.RLock()
+		pol, ok := p.cache[tenantID]
+		_, absent := p.unknown[tenantID]
+		gen := p.gen
+		p.mu.RUnlock()
+		if ok {
+			return pol, nil
+		}
+		if absent {
+			return nil, ErrTenantNotFound
+		}
+		pol, err := p.load(tenantID)
+		if pol, done, err := p.settle(tenantID, gen, pol, err); done {
+			return pol, err
+		}
 	}
-	if absent {
-		return nil, ErrTenantNotFound
-	}
-	// Cache miss: lazily load a tenant added since the last Refresh.
+	return nil, ErrTenantNotFound
+}
+
+// load reads and parses one tenant's policy from the store. It returns
+// ErrTenantNotFound when the store has none.
+func (p *MultiTenantProvider) load(tenantID string) (*Policy, error) {
 	raw, found, err := p.source.GetPolicyYAML(context.Background(), tenantID)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
-		if p.negative.Load() {
-			p.mu.Lock()
-			if p.gen == gen {
-				if len(p.unknown) >= maxUnknownTenants {
-					clear(p.unknown)
-				}
-				p.unknown[tenantID] = struct{}{}
-			}
-			p.mu.Unlock()
-		}
 		return nil, ErrTenantNotFound
 	}
-	pol, err = parsePolicyBytes(raw)
-	if err != nil {
-		return nil, err
-	}
+	return parsePolicyBytes(raw)
+}
+
+// settle turns the result of a load that started at generation gen into Get's
+// answer, caching it if no Refresh completed since. done is false when one did
+// and left the tenant out, so the loaded policy may be a removed tenant's.
+func (p *MultiTenantProvider) settle(tenantID string, gen uint64, loaded *Policy, loadErr error) (pol *Policy, done bool, err error) {
 	p.mu.Lock()
-	p.cache[tenantID] = pol
-	p.mu.Unlock()
-	return pol, nil
+	defer p.mu.Unlock()
+	if current, ok := p.cache[tenantID]; ok {
+		return current, true, nil
+	}
+	if loadErr == nil {
+		if p.gen != gen {
+			return nil, false, nil
+		}
+		p.cache[tenantID] = loaded
+		return loaded, true, nil
+	}
+	if loadErr == ErrTenantNotFound && p.gen == gen && p.negative.Load() {
+		if len(p.unknown) >= maxUnknownTenants {
+			clear(p.unknown)
+		}
+		p.unknown[tenantID] = struct{}{}
+	}
+	return nil, true, loadErr
 }
 
 // Watch delegates local-tenant watching to the base provider (so file

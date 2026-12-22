@@ -4,25 +4,29 @@ Drives a real Playwright Chromium browser through ``GuardedPage`` and
 asserts every gated method routes through ``/v1/check``. The framework
 is real; only the Vanzik server is mocked.
 
-These tests carry both ``@pytest.mark.integration`` and
-``@pytest.mark.playwright`` so a CI job that cannot install Chromium
-binaries can deselect them with ``-m "integration and not playwright"``.
-The CI integration-tests job runs ``playwright install --with-deps
-chromium`` before invoking pytest.
+Tests that open a page carry ``@pytest.mark.playwright`` as well as
+``@pytest.mark.integration``, so a CI job that cannot download Chromium
+runs the rest with ``-m "integration and not playwright"``. The CI
+integration-tests job runs ``playwright install --with-deps chromium``
+before invoking pytest.
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import json
+import sys
+from pathlib import Path
 
 import pytest
 
-# pyproject extras enforce install-time floor (browser-use>=0.4,
-# playwright>=1.40). importorskip just gates on import success.
-browser_use = pytest.importorskip("browser_use")
-playwright = pytest.importorskip("playwright")
-playwright_async_api = pytest.importorskip("playwright.async_api")
+from ..conftest import import_or_skip
+
+# The pyproject extra enforces the version ranges.
+browser_use = import_or_skip("browser_use")
+playwright = import_or_skip("playwright")
+playwright_async_api = import_or_skip("playwright.async_api")
 
 from vanzik import Guard  # noqa: E402
 from vanzik.adapters.browseruse import (  # noqa: E402
@@ -33,7 +37,7 @@ from vanzik.adapters.browseruse import (  # noqa: E402
 from .conftest import allow, deny  # noqa: E402
 
 
-pytestmark = [pytest.mark.integration, pytest.mark.playwright]
+pytestmark = pytest.mark.integration
 
 
 # A tiny static page served via a data: URL so we don't need a webserver.
@@ -95,6 +99,7 @@ def real_page():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.playwright
 class TestRealBrowserUseFullFlow:
     def test_real_browser_use_full_navigation_flow(self, integration_mock, real_page):
         """Navigate to a real page, evaluate JS, click a button.
@@ -121,6 +126,7 @@ class TestRealBrowserUseFullFlow:
         assert all(b["scope"] == "browser" for b in bodies)
 
 
+@pytest.mark.playwright
 class TestRealBrowserUseFormInput:
     def test_real_browser_use_form_fill_routes_through_data_scope(
         self, integration_mock, real_page
@@ -166,6 +172,108 @@ class TestRealBrowserUseFormInputRedaction:
         assert long_value not in body["command"]
 
 
+@pytest.mark.playwright
+class TestRealBrowserUseOwnPage:
+    """The page browser-use itself hands out, not one Playwright opened.
+
+    It is a Playwright page in browser-use 0.4 and 0.5 and browser-use's own
+    type in 0.11, which has ``goto`` and ``evaluate`` but not ``click`` or
+    ``fill``. ``goto`` and ``evaluate`` are therefore what every supported
+    release has to run through the gate.
+    """
+
+    def test_own_page_is_gated(self, integration_mock, monkeypatch):
+        monkeypatch.setenv("ANONYMIZED_TELEMETRY", "false")
+        from browser_use import BrowserSession
+        from playwright.async_api import async_playwright
+
+        guard = Guard(integration_mock.base_url, agent_id="bu-int-own-page")
+
+        async def title(page):
+            return await page.evaluate("() => document.title")
+
+        async def scenario():
+            async with async_playwright() as pw:
+                chromium = pw.chromium.executable_path
+            session = BrowserSession(
+                headless=True,
+                executable_path=chromium,
+                user_data_dir=None,
+                chromium_sandbox=False,
+                enable_default_extensions=False,  # downloads them
+            )
+            await session.start()
+            try:
+                page = await session.get_current_page()
+                gp = GuardedPage(page, guard)
+
+                integration_mock.set_default_check(deny(reason="rule:no-browsing"))
+                before = await title(page)
+                with pytest.raises(PermissionError):
+                    await gp.goto("data:text/html,<title>visited</title>")
+                with pytest.raises(PermissionError):
+                    await gp.evaluate("() => { document.title = 'changed' }")
+                assert await title(page) == before
+
+                integration_mock.set_default_check(allow())
+                await gp.goto("data:text/html,<title>visited</title>")
+                for _ in range(50):  # 0.11's goto returns before the page loads
+                    if await title(page) == "visited":
+                        break
+                    await asyncio.sleep(0.1)
+                assert await gp.evaluate("() => document.title") == "visited"
+            finally:
+                await session.kill()
+
+        asyncio.run(asyncio.wait_for(scenario(), timeout=90))
+        actions = [
+            json.loads(r["body"])["action"]
+            for r in integration_mock.requests_to("/v1/check")
+        ]
+        assert actions == ["goto", "evaluate", "goto", "evaluate"]
+
+
+class TestRealBrowserUseMCPClient:
+    """browser-use's own MCP client, with the MCP SDK the extra resolves.
+
+    browser-use imports fine with MCP SDK 2.x and only fails here, when it
+    reads a tool's schema, which is why the extra requires ``mcp<2``.
+    """
+
+    # browser-use 0.4 has no MCP client, so there these tests are not collected.
+    # Decided by version: a later release without the client is broken and fails.
+    __test__ = not importlib.metadata.version("browser-use").startswith("0.4.")
+
+    def test_registers_and_calls_an_mcp_tool(self, monkeypatch):
+        monkeypatch.setenv("ANONYMIZED_TELEMETRY", "false")
+        from browser_use.mcp.client import MCPClient
+
+        stub = Path(__file__).with_name("_mcp_stub_server.py")
+
+        async def scenario():
+            client = MCPClient("stub", sys.executable, [str(stub)])
+            await client.connect()
+            try:
+                if hasattr(client, "register_to_tools"):
+                    from browser_use import Tools
+
+                    tools = Tools()
+                    await client.register_to_tools(tools)
+                else:  # 0.5, where Tools is called Controller
+                    from browser_use import Controller
+
+                    tools = Controller()
+                    await client.register_to_controller(tools)
+                echo = tools.registry.registry.actions["echo"]
+                return await echo.function(params=echo.param_model(message="hi"))
+            finally:
+                await client.disconnect()
+
+        result = asyncio.run(asyncio.wait_for(scenario(), timeout=60))
+        assert "echoed: hi" in str(result)
+
+
+@pytest.mark.playwright
 class TestRealBrowserUseEvaluateGated:
     def test_real_browser_use_evaluate_gated(self, integration_mock, real_page):
         integration_mock.set_default_check(allow())
@@ -179,6 +287,7 @@ class TestRealBrowserUseEvaluateGated:
         assert len(integration_mock.requests_to("/v1/check")) == 2
 
 
+@pytest.mark.playwright
 class TestRealBrowserUseDeny:
     def test_real_browser_use_goto_denied_raises(self, integration_mock, real_page):
         """A DENY on goto must raise PermissionError BEFORE Playwright runs."""
@@ -192,6 +301,7 @@ class TestRealBrowserUseDeny:
         assert "denied" in str(ei.value).lower()
 
 
+@pytest.mark.playwright
 class TestRealBrowserUseAllowlist:
     def test_real_browser_use_arbitrary_method_blocked(self, integration_mock, real_page):
         """``screenshot`` is NOT in the GuardedPage gated set; calling it

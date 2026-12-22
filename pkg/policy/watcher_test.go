@@ -1,8 +1,11 @@
 package policy
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -26,30 +29,54 @@ rules:
       - pattern: "echo *"
 `
 
-// bumpMTime forces a file's mtime forward by 2 seconds. Some filesystems
-// record mtime at second precision, so a very fast rewrite + stat may see
-// the same mtime and the reload guard would no-op. Explicitly setting
-// ModTime removes that flake class.
-func bumpMTime(t *testing.T, path string) {
-	t.Helper()
-	future := time.Now().Add(2 * time.Second)
-	if err := os.Chtimes(path, future, future); err != nil {
-		t.Fatalf("os.Chtimes: %v", err)
-	}
-}
-
 // writePolicyFile writes body to path atomically (write + rename) so an
 // in-flight fsnotify watcher sees a single Create event rather than a
 // partial write.
 func writePolicyFile(t *testing.T, path, body string) {
 	t.Helper()
+	replacePolicyFile(t, path, body, time.Time{})
+}
+
+// replacePolicyFile is writePolicyFile with the replacement's mtime set
+// before the rename, so the watcher never sees the file with another one. A
+// zero mtime leaves the filesystem's own.
+func replacePolicyFile(t *testing.T, path, body string, mtime time.Time) {
+	t.Helper()
 	tmp := path + ".writing"
 	if err := os.WriteFile(tmp, []byte(body), 0600); err != nil {
 		t.Fatalf("write tmp: %v", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if !mtime.IsZero() {
+		if err := os.Chtimes(tmp, mtime, mtime); err != nil {
+			t.Fatalf("os.Chtimes: %v", err)
+		}
+	}
+	// Windows refuses to replace a file while the watcher has it open to
+	// read it, so retry there; elsewhere the first attempt succeeds.
+	var err error
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if err = os.Rename(tmp, path); err == nil || runtime.GOOS != "windows" {
+			break
+		}
+	}
+	if err != nil {
 		t.Fatalf("rename tmp: %v", err)
 	}
+}
+
+// namedPolicyYAML is a valid policy that callbacks can tell apart by name.
+func namedPolicyYAML(name string) string {
+	return strings.Replace(minPolicyYAML, "name: test", "name: "+name, 1)
+}
+
+// modTimeOf returns path's current modification time.
+func modTimeOf(t *testing.T, path string) time.Time {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.ModTime()
 }
 
 // waitForReload waits up to timeout for a callback on ch and fails the test
@@ -67,7 +94,7 @@ func waitForReload(t *testing.T, ch <-chan *Policy, timeout time.Duration) *Poli
 }
 
 // TestWatchFile_ReloadsOnWrite: the primary contract — any write that
-// advances mtime must trigger the callback with the new policy.
+// changes the content must trigger the callback with the new policy.
 func TestWatchFile_ReloadsOnWrite(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "policy.yaml")
@@ -85,7 +112,6 @@ func TestWatchFile_ReloadsOnWrite(t *testing.T) {
 	if err := os.WriteFile(path, []byte(alternatePolicyYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
-	bumpMTime(t, path)
 
 	// 5s covers worst-case poll fallback (two poll intervals + slack).
 	pol := waitForReload(t, ch, 5*time.Second)
@@ -113,11 +139,159 @@ func TestWatchFile_AtomicReplace(t *testing.T) {
 	defer w.Close()
 
 	writePolicyFile(t, path, alternatePolicyYAML)
-	bumpMTime(t, path)
 
 	pol := waitForReload(t, ch, 5*time.Second)
 	if pol.Name != "test-updated" {
 		t.Errorf("atomic-replace callback received name=%q, want %q", pol.Name, "test-updated")
+	}
+}
+
+// TestWatchFile_ReplacementTimestamps: a replacement with different content
+// must load whatever its modification time says. Each case renames a file
+// with that exact mtime into place, so the outcome does not depend on the
+// filesystem clock or on when the watcher runs.
+func TestWatchFile_ReplacementTimestamps(t *testing.T) {
+	cases := []struct {
+		name   string
+		offset time.Duration // replacement mtime relative to the loaded file's
+	}{
+		{"identical", 0},
+		{"earlier", -24 * time.Hour},
+		{"later", 24 * time.Hour},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "policy.yaml")
+			writePolicyFile(t, path, minPolicyYAML)
+			loaded := modTimeOf(t, path)
+
+			ch := make(chan *Policy, 4)
+			w, err := WatchFile(path, func(p *Policy) { ch <- p })
+			if err != nil {
+				t.Fatalf("WatchFile: %v", err)
+			}
+			defer w.Close()
+
+			replacePolicyFile(t, path, alternatePolicyYAML, loaded.Add(tc.offset))
+			if pol := waitForReload(t, ch, 5*time.Second); pol.Name != "test-updated" {
+				t.Errorf("callback received name=%q, want %q", pol.Name, "test-updated")
+			}
+		})
+	}
+}
+
+// TestWatchFile_FutureTimestampThenNormalSave: a policy stamped in the future
+// (a wrong clock, an archive that preserves mtimes) must not block the saves
+// that follow it.
+func TestWatchFile_FutureTimestampThenNormalSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	writePolicyFile(t, path, minPolicyYAML)
+
+	ch := make(chan *Policy, 4)
+	w, err := WatchFile(path, func(p *Policy) { ch <- p })
+	if err != nil {
+		t.Fatalf("WatchFile: %v", err)
+	}
+	defer w.Close()
+
+	replacePolicyFile(t, path, namedPolicyYAML("future"), time.Now().Add(365*24*time.Hour))
+	if pol := waitForReload(t, ch, 5*time.Second); pol.Name != "future" {
+		t.Fatalf("callback received name=%q, want %q", pol.Name, "future")
+	}
+	writePolicyFile(t, path, namedPolicyYAML("normal"))
+	if pol := waitForReload(t, ch, 5*time.Second); pol.Name != "normal" {
+		t.Errorf("callback received name=%q, want %q", pol.Name, "normal")
+	}
+}
+
+// TestWatchFile_RapidReplacements: after a burst of replacements that all
+// carry one mtime, the policy in force must be the last one written. Reloads
+// may skip intermediate versions, but not the final one.
+func TestWatchFile_RapidReplacements(t *testing.T) {
+	const writes = 50
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	writePolicyFile(t, path, minPolicyYAML)
+	loaded := modTimeOf(t, path)
+
+	ch := make(chan *Policy, writes)
+	w, err := WatchFile(path, func(p *Policy) { ch <- p })
+	if err != nil {
+		t.Fatalf("WatchFile: %v", err)
+	}
+	defer w.Close()
+
+	last := ""
+	for i := 0; i < writes; i++ {
+		last = fmt.Sprintf("v%d", i)
+		replacePolicyFile(t, path, namedPolicyYAML(last), loaded)
+	}
+	for waitForReload(t, ch, 5*time.Second).Name != last {
+	}
+}
+
+// TestWatchFile_SymlinkSwap: a mounted Kubernetes ConfigMap updates by
+// replacing the ..data link that policy.yaml points through, with no event on
+// policy.yaml itself.
+func TestWatchFile_SymlinkSwap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot rename over a directory symlink")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.yaml")
+	link := func(target, name string) {
+		t.Helper()
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, v := range []string{"v1", "v2", "v3"} {
+		if err := os.Mkdir(filepath.Join(dir, v), 0700); err != nil {
+			t.Fatal(err)
+		}
+		writePolicyFile(t, filepath.Join(dir, v, "policy.yaml"), namedPolicyYAML(v))
+	}
+	link("v1", "..data")
+	link(filepath.Join("..data", "policy.yaml"), "policy.yaml")
+
+	ch := make(chan *Policy, 4)
+	w, err := WatchFile(path, func(p *Policy) { ch <- p })
+	if err != nil {
+		t.Fatalf("WatchFile: %v", err)
+	}
+	defer w.Close()
+
+	// The first swap may be picked up by the watcher's initial read; once it
+	// has been, only an event can deliver the second.
+	for _, v := range []string{"v2", "v3"} {
+		link(v, "..data_tmp")
+		if err := os.Rename(filepath.Join(dir, "..data_tmp"), filepath.Join(dir, "..data")); err != nil {
+			t.Fatal(err)
+		}
+		if pol := waitForReload(t, ch, 5*time.Second); pol.Name != v {
+			t.Fatalf("callback received name=%q, want %q", pol.Name, v)
+		}
+	}
+}
+
+// TestWatchFile_UnchangedContentDoesNotFire: rewriting the same bytes is not
+// a policy change. The later real change is the sentinel: the first callback
+// must be that one.
+func TestWatchFile_UnchangedContentDoesNotFire(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	writePolicyFile(t, path, minPolicyYAML)
+	loaded := modTimeOf(t, path)
+
+	ch := make(chan *Policy, 4)
+	w, err := WatchFile(path, func(p *Policy) { ch <- p })
+	if err != nil {
+		t.Fatalf("WatchFile: %v", err)
+	}
+	defer w.Close()
+
+	replacePolicyFile(t, path, minPolicyYAML, loaded.Add(time.Hour))
+	replacePolicyFile(t, path, alternatePolicyYAML, loaded.Add(2*time.Hour))
+	if pol := waitForReload(t, ch, 5*time.Second); pol.Name != "test-updated" {
+		t.Errorf("first callback received name=%q, want %q", pol.Name, "test-updated")
 	}
 }
 
@@ -141,7 +315,6 @@ func TestWatchFile_BadYAMLKeepsWatcherAlive(t *testing.T) {
 	if err := os.WriteFile(path, []byte("not: valid: yaml: ["), 0600); err != nil {
 		t.Fatal(err)
 	}
-	bumpMTime(t, path)
 
 	select {
 	case p := <-ch:
@@ -154,7 +327,6 @@ func TestWatchFile_BadYAMLKeepsWatcherAlive(t *testing.T) {
 	if err := os.WriteFile(path, []byte(alternatePolicyYAML), 0600); err != nil {
 		t.Fatal(err)
 	}
-	bumpMTime(t, path)
 
 	pol := waitForReload(t, ch, 5*time.Second)
 	if pol.Name != "test-updated" {

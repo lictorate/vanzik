@@ -46,7 +46,22 @@
     "typescript": "^6.0.0",
     "@types/node": "^22.0.0",
     "jest": "^30.0.0",
-    "ts-jest": "^29.4.0",
+    "ts-jest": "^29.4.15",
     "@types/jest": "^30.0.0"
+  },
+  "overrides": {
+    "@jest/reporters": {
+      "glob": "^14.0.6"
+    },
+    "jest-config": {
+      "glob": "^14.0.6"
+    },
+    "jest-runtime": {
+      "glob": "^14.0.6"
+    },
+    "test-exclude": {
+      "glob": "^14.0.6",
+      "minimatch": "^11.0.10"
+    }
   }
 }

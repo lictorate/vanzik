@@ -13,10 +13,11 @@ import json
 
 import pytest
 
+from ..conftest import import_or_skip
 
-browser_use = pytest.importorskip("browser_use")  # floor enforced by pyproject extras
-playwright = pytest.importorskip("playwright")
-playwright_async_api = pytest.importorskip("playwright.async_api")
+browser_use = import_or_skip("browser_use")  # versions enforced by the pyproject extra
+playwright = import_or_skip("playwright")
+playwright_async_api = import_or_skip("playwright.async_api")
 
 from vanzik import Guard  # noqa: E402
 from vanzik.adapters.browseruse import GuardedPage  # noqa: E402

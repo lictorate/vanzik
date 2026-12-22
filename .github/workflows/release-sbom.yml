@@ -32,7 +32,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: Build vanzik binary (matches Dockerfile flags)
         run: |
@@ -41,9 +41,9 @@ jobs:
             go build -ldflags="-s -w" -o dist/vanzik ./cmd/vanzik
 
       - name: Install syft
-        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
-          syft-version: v1.55.0
+          syft-version: v1.58.0
 
       - name: Generate SPDX SBOM
         run: |

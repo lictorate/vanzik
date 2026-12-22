@@ -1,10 +1,52 @@
 """Shared fixtures for Vanzik Python SDK tests."""
 
+import importlib
+import importlib.util
 import json
 import threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 import pytest
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--fail-on-skip",
+        action="store_true",
+        help="fail a selected test, or a test file, that skips itself (CI, "
+        "where everything the selected tests need is installed)",
+    )
+
+
+def _fail_if_skipped(config, report):
+    # An xfail also has the outcome "skipped"; it ran, so it is left alone.
+    if config.getoption("--fail-on-skip") and report.skipped and not hasattr(report, "wasxfail"):
+        reason = report.longrepr[2] if isinstance(report.longrepr, tuple) else report.longrepr
+        report.outcome = "failed"
+        report.longrepr = f"required test did not run (--fail-on-skip): {reason}"
+    return report
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item):
+    return _fail_if_skipped(item.config, (yield))
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_make_collect_report(collector):
+    return _fail_if_skipped(collector.config, (yield))
+
+
+def import_or_skip(name):
+    """Import an optional dependency, skipping only if it is not installed.
+
+    ``pytest.importorskip`` also skips when the package is installed but one
+    of its own dependencies is missing, which turns a broken install into a
+    green run. Here that ImportError propagates and fails the run.
+    """
+    if importlib.util.find_spec(name.partition(".")[0]) is None:
+        pytest.skip(f"{name} is not installed", allow_module_level=True)
+    return importlib.import_module(name)
 
 
 class MockVanzikHandler(BaseHTTPRequestHandler):

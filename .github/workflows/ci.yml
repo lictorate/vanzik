@@ -39,7 +39,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: Build
         shell: bash
@@ -104,7 +104,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: Start a systemd user instance (Linux)
         if: runner.os == 'Linux'
@@ -131,12 +131,12 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8.0.0
         with:
-          version: v2.12.2
+          version: v2.16.0
 
   # CVE scan with reachability analysis. govulncheck only flags advisories
   # whose vulnerable symbol is actually called from our code, so it stays
@@ -152,10 +152,10 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@v1.9.0
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       - name: Run govulncheck
         run: govulncheck ./...
@@ -178,7 +178,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       # Blocking gate. Security is verified live against OSV.dev per exact
       # pinned version (DEPAUDIT_ONLINE=1); performance comes from the in-repo
@@ -209,21 +209,18 @@ jobs:
           DEPAUDIT_ONLINE: '1'
         run: go test -run '^TestDependencyAudit_Report$' -count=1 -v ./pkg/depaudit
 
-      # Live npm advisory discovery for the TS SDK (dev-only deps). Reads the
-      # committed package-lock.json, so no install step is needed; without a
-      # lockfile `npm audit` fails with ENOLOCK. Non-blocking: surfaces new
-      # advisories to triage into the registry without gating an unrelated
-      # transitive bump. The blocking teeth are the Go gate above +
-      # govulncheck.
+      # npm advisories for the TS SDK, transitive packages included (the gate
+      # above covers direct ones only). High and critical findings block.
+      # Reads the committed package-lock.json, so no install step is needed;
+      # without a lockfile `npm audit` fails with ENOLOCK.
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
 
-      - name: npm audit (TypeScript SDK, informational)
+      - name: npm audit (TypeScript SDK)
         working-directory: plugins/typescript
-        continue-on-error: true
-        run: npm audit --omit=optional
+        run: npm audit --audit-level=high
 
   python-test:
     runs-on: ubuntu-latest
@@ -245,7 +242,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: Build vanzik binary for E2E tests
         run: go build -o vanzik ./cmd/vanzik
@@ -272,8 +269,7 @@ jobs:
         working-directory: plugins/python
         # The E2E suite (test_end_to_end_real_server.py) MUST execute — if
         # the binary isn't discoverable it silently skips, which masks real
-        # regressions. We run those tests with --runxfail and a non-skipped
-        # assertion below.
+        # regressions. The next step runs it again with --fail-on-skip.
         #
         # `-m "not integration"` deselects the real-framework integration
         # suite (plugins/python/tests/integration/), which has its own job
@@ -284,59 +280,36 @@ jobs:
 
       - name: Assert E2E tests actually ran (no silent skip)
         working-directory: plugins/python
-        run: |
-          # Re-run only the E2E file with -ra; count "PASSED" lines, which
-          # must be > 0. If the binary path breaks, every test will be
-          # "SKIPPED" and the count will be 0, failing the job.
-          passed=$(pytest tests/test_end_to_end_real_server.py -v --no-header 2>&1 | grep -c "PASSED" || true)
-          echo "E2E passed count: $passed"
-          if [ "$passed" -lt 10 ]; then
-            echo "ERROR: E2E tests skipped silently; expected >=10 passes, got $passed"
-            exit 1
-          fi
+        # Without the binary every test in this file skips; here that fails.
+        run: pytest --fail-on-skip -p no:cacheprovider tests/test_end_to_end_real_server.py
 
   # Real-framework integration tests. Each matrix entry installs ONE
   # framework extra and runs only its targeted integration test file —
   # keeps install time bounded and isolates per-framework breakage.
   #
-  # Every leg blocks except browser-use (allow_failure: true). Its
-  # `playwright install` pulls ~200MB of Chromium from a CDN and is the known
-  # flake, and it tests against LIVE upstream releases, so a red leg usually
-  # means upstream drift, not a Vanzik regression; gating merges on it would
-  # let an unrelated framework release block every merge. Its failures still
-  # surface (the red leg + the weekly cron run). The Vanzik-owned contract is
-  # covered by the blocking `python-test` adapter unit tests and the other
-  # legs here.
+  # Every leg blocks, and --fail-on-skip (tests/conftest.py) fails it if a test
+  # or a test file skips itself: the leg installed the framework, so a skip
+  # means the install is broken. The one thing allowed to fail is the
+  # browser-use leg's Chromium download (~200MB from a CDN, a known flake). The
+  # tests that need a page are then left out with a warning, and the install,
+  # the imports and the other tests still have to pass.
   integration-tests:
     runs-on: ubuntu-latest
-    # A red leg fails CI unless its matrix entry sets allow_failure.
-    continue-on-error: ${{ matrix.allow_failure }}
     strategy:
       fail-fast: false
       matrix:
+        # mcp: the Python MCP gateway adapter against a stdio MCP server
+        # (tests/integration/_mcp_stub_server.py).
+        # openai-agents: a real Agent + Runner loop driven by an offline fake
+        # Model: no network, no API key.
         framework: [langchain, crewai, browser-use, mcp, openai-agents]
-        include:
-          - framework: langchain
-            allow_failure: false
-          - framework: crewai
-            allow_failure: false
-          - framework: browser-use
-            allow_failure: true
-          # The Python MCP gateway adapter against a real stdio MCP server
-          # (tests/integration/_mcp_stub_server.py).
-          - framework: mcp
-            allow_failure: false
-          # A real Agent + Runner loop driven by an offline fake Model: no
-          # network, no API key.
-          - framework: openai-agents
-            allow_failure: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go (build vanzik binary)
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: Build vanzik binaries
         run: |
@@ -355,13 +328,25 @@ jobs:
           pip install --upgrade pip
           pip install -e ".[${{ matrix.framework }},dev]"
 
-      - name: Install Playwright browsers (browser-use only)
+      # browser-use resolves some names lazily, so import what users import.
+      - name: Check the browser-use install
         if: matrix.framework == 'browser-use'
         working-directory: plugins/python
         run: |
-          # Downloads ~200MB of Chromium; the leg is advisory
-          # (allow_failure), so a transient CDN failure does not block PRs.
-          python -m playwright install --with-deps chromium
+          pip check
+          python -c "from browser_use import Agent, BrowserSession; import playwright.async_api, vanzik.adapters.browseruse"
+
+      - name: Install Chromium's system packages (browser-use only)
+        if: matrix.framework == 'browser-use'
+        working-directory: plugins/python
+        run: python -m playwright install-deps chromium
+
+      - name: Download Chromium (browser-use only)
+        id: chromium
+        if: matrix.framework == 'browser-use'
+        continue-on-error: true
+        working-directory: plugins/python
+        run: python -m playwright install chromium
 
       - name: Run integration tests (${{ matrix.framework }})
         working-directory: plugins/python
@@ -372,6 +357,7 @@ jobs:
           # runner image doesn't smuggle in a real proxy.
           VANZIK_URL: http://127.0.0.1:0
           VANZIK_LLM_PROXY_BIN: ${{ github.workspace }}/vanzik-llm-proxy
+          CHROMIUM: ${{ steps.chromium.outcome }}
         run: |
           # Each framework's integration files run in isolation — this
           # makes the matrix output cleaner and surfaces a per-framework
@@ -385,22 +371,26 @@ jobs:
             mcp)         files="$d/test_at_mcp_gateway.py" ;;
             openai-agents) files="$d/test_real_openai_agents.py $d/test_at_real_openai_agents.py" ;;
           esac
-          pytest -v -rs -m integration $files
+          marks=integration
+          if [ "$CHROMIUM" = failure ]; then
+            echo "::warning::Chromium did not download; the tests that need a page did not run"
+            marks="integration and not playwright"
+          fi
+          pytest -v --fail-on-skip -m "$marks" $files
 
   # Fresh install of every extra at once. Catches an extras set that no
   # longer resolves, resolves to a framework version the adapters don't
   # support, or breaks an adapter (e.g. [all] resolving crewai 0.193, whose
-  # tool dispatch bypassed the CrewAI adapter). Advisory: an upstream release
-  # can break the resolution at any time, and the weekly cron surfaces it.
+  # tool dispatch bypassed the CrewAI adapter). Blocks, like the per-framework
+  # legs above; only the Chromium download may fail.
   python-extras-all:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: Build vanzik binaries
         run: |
@@ -418,17 +408,31 @@ jobs:
           pip install -e ".[all,dev]"
           pip check
           pip list | grep -i -E '^(crewai|browser-use|langchain|langchain-core|mcp|openai-agents|pydantic) '
+          python -c "from browser_use import Agent, BrowserSession; import playwright.async_api, agents, crewai, langchain, langgraph, mcp"
 
-      - name: Install Playwright Chromium
+      - name: Install Chromium's system packages
         working-directory: plugins/python
-        run: python -m playwright install --with-deps chromium
+        run: python -m playwright install-deps chromium
+
+      - name: Download Chromium
+        id: chromium
+        continue-on-error: true
+        working-directory: plugins/python
+        run: python -m playwright install chromium
 
       - name: Unit and integration suites
         working-directory: plugins/python
         env:
           VANZIK_URL: http://127.0.0.1:0
           VANZIK_LLM_PROXY_BIN: ${{ github.workspace }}/vanzik-llm-proxy
-        run: pytest -q -rs -p no:cacheprovider tests
+          CHROMIUM: ${{ steps.chromium.outcome }}
+        run: |
+          marks=
+          if [ "$CHROMIUM" = failure ]; then
+            echo "::warning::Chromium did not download; the tests that need a page did not run"
+            marks="not playwright"
+          fi
+          pytest -q --fail-on-skip -p no:cacheprovider -m "$marks" tests
 
   typescript-build:
     runs-on: ubuntu-latest
@@ -466,13 +470,13 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build Docker image
-        run: docker build -t vanzik:ci .
+        run: docker build --no-cache-filter runtime -t vanzik:ci .
 
       # Fail on high or critical OS-package vulnerabilities that have a fix.
       # Go modules are left to the vulncheck job (see .grype.yaml). The
       # Monday cron re-runs this against fresh Alpine advisories.
       - name: Scan the image for vulnerabilities
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: vanzik:ci
           fail-build: true
@@ -480,7 +484,7 @@ jobs:
           only-fixed: true
           output-format: table
           config: .grype.yaml
-          grype-version: v0.121.0
+          grype-version: v0.124.0
 
       - name: Smoke test the container
         run: |
@@ -538,7 +542,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: Run Postgres-backed store + persist tests
         env:
@@ -559,7 +563,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - name: Hot-path p99 latency gates (<3ms)
         # Three blocking gates: the persistence integration hot path, the pure

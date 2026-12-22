@@ -13,7 +13,19 @@ fail the build for routine upstream releases.
 
 A dependency is **UNSAFE** (fails) only when its current version is inside an
 advisory's affected range **and** a fixed release exists, i.e. an upgrade would
-actually resolve a real security or performance problem.
+actually resolve a real security or performance problem. A version range that no
+version satisfies (`>=2,<1`) also fails: nothing could be checked.
+
+Passing the gate is not the same as being verified. The report gives each
+dependency one verdict, and its totals count those:
+
+| Verdict | Meaning | Gate |
+|---|---|---|
+| `verified` | exact version, checked live against OSV.dev | passes |
+| `registry` | checked against this registry only | passes |
+| `unchecked` | the version, or part of the range, could not be read | passes, unless the range overlaps an advisory here |
+| `no fix` | a known issue without a fixed release | passes |
+| `UNSAFE` | a known issue an upgrade resolves, or a contradictory range | fails |
 
 ## How security is actually verified (not assumed)
 
