@@ -48,9 +48,10 @@ database schema was added, removed or renamed.
 - The policy file reloads when its content changes, whatever its modification
   time says. `touch` without an edit no longer triggers a reload or a
   `Policy reloaded` line.
-- The Python SDK's `browser-use` extra now installs browser-use 0.11.x with
-  `mcp>=1.30.0,<2.0`. It accepts 0.4, 0.5 and 0.11.3 or later 0.11 releases. If
-  you have 0.12 or 0.13, this is a downgrade. 0.4.x and 0.5.0 also need
+- The Python SDK's `browser-use` extra now accepts browser-use 0.4, 0.5 and
+  0.11.3 or later 0.11 releases, with `mcp>=1.30.0,<2.0`. A fresh install
+  selected 0.11.13 as of 2026-12-21. If you have 0.12 or 0.13, this is a
+  downgrade. 0.4.x and 0.5.0 also need
   `playwright<1.58`. See [`ADAPTERS.md`](ADAPTERS.md#pinning-rationale).
 - The Python SDK's `mcp` extra is now `mcp>=1.30.0,!=2.0.*,!=2.1.*,<3.0`. An
   environment pinned to an MCP SDK release outside that range no longer

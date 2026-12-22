@@ -348,10 +348,11 @@ Policies are YAML files in `configs/`. See the included examples:
 
 ### Policy Hot-Reload
 
-Policy edits take effect without a restart: the server always watches the
-`--policy` file (fsnotify, falling back to re-reading it every 2 s
-where fsnotify isn't available). `--watch` only adds a log line for each
-reload:
+Changes to the enforcement rules take effect without a restart: the server
+always watches the `--policy` file (fsnotify, falling back to re-reading it
+every 2 s where fsnotify isn't available). The `notifications:` and `proxy:`
+settings are read at startup, so changing them needs a restart. `--watch`
+only adds a log line for each reload:
 
 ```bash
 vanzik server --policy configs/default.yaml --watch
