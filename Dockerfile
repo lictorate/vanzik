@@ -36,7 +36,7 @@ RUN for b in vanzik vanzik-mcp-gateway vanzik-llm-proxy; do \
     done
 
 # Runtime stage
-FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS runtime
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS runtime
 
 # The pinned base image lags the fixes already in its branch's repository, so
 # upgrade every installed package rather than keep a list of them. Docker
