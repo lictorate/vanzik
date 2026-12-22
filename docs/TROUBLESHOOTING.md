@@ -61,9 +61,9 @@ vanzik server --base-url https://guard.example.com ...
 vanzik server --policy ./my-policy.yaml --watch ...
 ```
 
-**Likely cause (b):** the server got no event for the edit. It watches the directory that holds the `--policy` path, and re-reads the file every 2s only when fsnotify can't start. An edit made elsewhere produces no event there: the path is a symlink to a file in another directory, or the file is on a network mount and was changed from another host. Point `--policy` at the real file, or restart the server. The file's modification time doesn't matter, and `touch` doesn't force a reload: only a change of content does.
+**Likely cause (b):** the server can't see the new content yet. Filesystem events make a reload immediate, and the server also re-reads the `--policy` path every 2s to recover changes that produced no event, such as an edit to a file in another directory that the path links to. Both depend on what the server's host reads at that path: a network mount can keep serving cached content after another host has changed the file. Compare the file from the server's host (or inside its container) with your edit. The file's modification time doesn't matter, and `touch` doesn't force a reload: only a change of content does.
 
-**Likely cause (c):** your edit is syntactically invalid. Parse errors are logged but do **not** halt the watcher — the old policy keeps serving. Check the server log for `Policy reload failed:` and run `vanzik validate --policy configs/default.yaml` to pinpoint the error.
+**Likely cause (c):** your edit is syntactically invalid. Parse errors are logged (once per broken version, not on every re-read) but do **not** halt the watcher — the old policy keeps serving. Check the server log for `Policy reload failed:` and run `vanzik validate --policy configs/default.yaml` to pinpoint the error.
 
 ---
 

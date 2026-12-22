@@ -93,7 +93,7 @@ func validatePolicyBytes(data []byte) error {
 // synonym).
 //
 // Hot-reload is delegated to FileWatcher (pkg/policy/watcher.go), which
-// prefers fsnotify and falls back to polling. On a successful
+// reacts to fsnotify events and re-reads the file periodically. On a successful
 // reload the provider swaps its cached *Policy and fans the new pointer
 // out to every Watch() callback registered with this provider.
 type FilePolicyProvider struct {

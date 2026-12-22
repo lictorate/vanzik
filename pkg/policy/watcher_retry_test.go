@@ -7,13 +7,17 @@ package policy
 // silently dropping the policy change. See watcher.go.
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -71,6 +75,60 @@ func TestReload_MalformedKeepsLastGoodThenRecovers(t *testing.T) {
 	h.wantFired(t, "valid replacement", "test-updated")
 }
 
+// TestReload_RepeatedFailureIsLoggedOnce: the periodic read meets the same
+// broken file on every interval, and must report it once.
+func TestReload_RepeatedFailureIsLoggedOnce(t *testing.T) {
+	var logged bytes.Buffer
+	out := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(out)
+
+	h := newReloadHarness(t)
+	reports := 0
+	step := func(name string, wantReports int) {
+		t.Helper()
+		for range 3 {
+			h.reload()
+		}
+		reports += wantReports
+		if got := strings.Count(logged.String(), "Policy reload failed"); got != reports {
+			t.Fatalf("%s: %d failures logged in total, want %d:\n%s", name, got, reports, &logged)
+		}
+	}
+	const malformed = "not: valid: yaml: ["
+
+	writePolicyFile(t, h.path, malformed)
+	step("malformed", 1)
+	writePolicyFile(t, h.path, "name: \"no version field\"\n")
+	step("another failure", 1)
+	writePolicyFile(t, h.path, minPolicyYAML)
+	step("policy in force restored", 0)
+	writePolicyFile(t, h.path, malformed)
+	step("malformed again", 1)
+	h.wantFired(t, "no new valid policy yet")
+	writePolicyFile(t, h.path, alternatePolicyYAML)
+	step("valid replacement", 0)
+	h.wantFired(t, "valid replacement", "test-updated")
+	writePolicyFile(t, h.path, malformed)
+	step("malformed after a reload", 1)
+
+	// A path that exists but can't be read as a file.
+	if err := os.Remove(h.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(h.path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	step("unreadable", 1)
+	if err := os.Remove(h.path); err != nil {
+		t.Fatal(err)
+	}
+	step("missing", 0)
+	writePolicyFile(t, h.path, namedPolicyYAML("back"))
+	step("readable again", 0)
+	h.wantFired(t, "readable again", "test-updated", "back")
+}
+
 func TestReload_UnchangedContentDoesNotFire(t *testing.T) {
 	h := newReloadHarness(t)
 	for _, offset := range []time.Duration{0, time.Hour, -time.Hour} {
@@ -105,13 +163,13 @@ func TestReload_NoCallbackAfterClose(t *testing.T) {
 	h.wantFired(t, "after Close")
 }
 
-// TestWatchLoops_ReloadAndStop runs each watch loop on its own: both must
-// pick up a replacement that keeps the loaded file's mtime, and both must
-// return once the watcher is closed.
+// TestWatchLoops_ReloadAndStop runs each watch loop on its own: all must
+// pick up a replacement that keeps the loaded file's mtime, and all must
+// return once the watcher is closed. "events only" has no periodic read, so
+// there a reload can come only from fsnotify.
 func TestWatchLoops_ReloadAndStop(t *testing.T) {
-	loops := map[string]func(*testing.T, *FileWatcher){
-		"poll": func(_ *testing.T, w *FileWatcher) { w.poll() },
-		"fsnotify": func(t *testing.T, w *FileWatcher) {
+	withNotify := func(loop func(*FileWatcher, *fsnotify.Watcher)) func(*testing.T, *FileWatcher) {
+		return func(t *testing.T, w *FileWatcher) {
 			notify, err := fsnotify.NewWatcher()
 			if err != nil {
 				t.Errorf("fsnotify.NewWatcher: %v", err)
@@ -120,8 +178,16 @@ func TestWatchLoops_ReloadAndStop(t *testing.T) {
 			if err := notify.Add(filepath.Dir(w.path)); err != nil {
 				t.Errorf("notify.Add: %v", err)
 			}
-			w.watchFS(notify)
-		},
+			loop(w, notify)
+		}
+	}
+	loops := map[string]func(*testing.T, *FileWatcher){
+		"poll":     func(_ *testing.T, w *FileWatcher) { w.poll() },
+		"fsnotify": withNotify((*FileWatcher).watchFS),
+		"events only": withNotify(func(w *FileWatcher, notify *fsnotify.Watcher) {
+			defer notify.Close()
+			w.handleEvents(notify.Events, notify.Errors, nil)
+		}),
 	}
 	for name, loop := range loops {
 		t.Run(name, func(t *testing.T) {
@@ -156,8 +222,9 @@ func TestWatchLoops_ReloadAndStop(t *testing.T) {
 
 // TestHandleEvents_IgnoresUnrelatedFiles: only events for the policy's own
 // entries may read it. The file changes without an event of its own, so any
-// read shows up as a callback. The channel is unbuffered: once a send
-// returns, the loop has finished with the event before it.
+// read shows up as a callback. There is no periodic read here, which would
+// find that change. The channel is unbuffered: once a send returns, the loop
+// has finished with the event before it.
 func TestHandleEvents_IgnoresUnrelatedFiles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "policy.yaml")
 	writePolicyFile(t, path, minPolicyYAML)
@@ -170,7 +237,7 @@ func TestHandleEvents_IgnoresUnrelatedFiles(t *testing.T) {
 	}
 	defer w.Close()
 	events, errs := make(chan fsnotify.Event), make(chan error)
-	go w.handleEvents(events, errs)
+	go w.handleEvents(events, errs, nil)
 	send := func(name string, op fsnotify.Op) {
 		events <- fsnotify.Event{Name: filepath.Join(filepath.Dir(path), name), Op: op}
 	}
@@ -196,6 +263,297 @@ func TestHandleEvents_IgnoresUnrelatedFiles(t *testing.T) {
 	errs <- fsnotify.ErrEventOverflow
 	if pol := waitForReload(t, ch, 5*time.Second); pol.Name != "edit-2" {
 		t.Errorf("after an overflow: callback %q, want %q", pol.Name, "edit-2")
+	}
+}
+
+// loopHarness runs handleEvents with events and ticks that the test sends. The
+// channels are unbuffered: once a send returns, the loop has finished with
+// whatever it received before.
+type loopHarness struct {
+	*FileWatcher
+	path   string
+	events chan fsnotify.Event
+	ticks  chan time.Time
+	fired  chan *Policy
+	exited chan struct{}
+}
+
+func startLoop(t *testing.T, path string) *loopHarness {
+	t.Helper()
+	applied, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &loopHarness{
+		path:   path,
+		events: make(chan fsnotify.Event),
+		ticks:  make(chan time.Time),
+		fired:  make(chan *Policy, 16),
+		exited: make(chan struct{}),
+	}
+	h.FileWatcher = &FileWatcher{
+		path:     path,
+		callback: func(p *Policy) { h.fired <- p },
+		applied:  applied,
+		done:     make(chan struct{}),
+	}
+	go func() {
+		defer close(h.exited)
+		h.handleEvents(h.events, make(chan error), h.ticks)
+	}()
+	t.Cleanup(h.Close)
+	h.settle()
+	return h
+}
+
+// settle returns once the loop has finished with everything sent before. The
+// event is for a file that is not the policy, so it causes no read itself.
+func (h *loopHarness) settle() {
+	h.events <- fsnotify.Event{Name: filepath.Join(filepath.Dir(h.path), "unrelated"), Op: fsnotify.Create}
+}
+
+// tick makes the periodic read due.
+func (h *loopHarness) tick(t *testing.T) {
+	t.Helper()
+	select {
+	case h.ticks <- time.Time{}:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop did not take a tick within 5s")
+	}
+}
+
+func (h *loopHarness) wantFired(t *testing.T, step string, want ...string) {
+	t.Helper()
+	h.settle()
+	var got []string
+	for len(h.fired) > 0 {
+		got = append(got, (<-h.fired).Name)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s: callbacks = %q, want %q", step, got, want)
+	}
+}
+
+func symlinkOrSkip(t *testing.T, target, name string) {
+	t.Helper()
+	if err := os.Symlink(filepath.FromSlash(target), name); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("creating symlinks needs a privilege here: %v", err)
+		}
+		t.Fatal(err)
+	}
+}
+
+// TestHandleEvents_ChangeWithoutEvent: a change that produced no event must be
+// found by the next periodic read. The layouts are ones where an fsnotify
+// backend really stays silent.
+func TestHandleEvents_ChangeWithoutEvent(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		setup  func(t *testing.T, dir, path string)
+		change func(t *testing.T, dir, path string)
+	}{
+		{"replacement",
+			func(t *testing.T, _, path string) { writePolicyFile(t, path, minPolicyYAML) },
+			func(t *testing.T, _, path string) { writePolicyFile(t, path, namedPolicyYAML("new")) }},
+		{"symlink swap",
+			func(t *testing.T, dir, path string) {
+				for v, body := range map[string]string{"v1": minPolicyYAML, "v2": namedPolicyYAML("new")} {
+					if err := os.Mkdir(filepath.Join(dir, v), 0700); err != nil {
+						t.Fatal(err)
+					}
+					writePolicyFile(t, filepath.Join(dir, v, "policy.yaml"), body)
+				}
+				symlinkOrSkip(t, "v1", filepath.Join(dir, "..data"))
+				symlinkOrSkip(t, "..data/policy.yaml", path)
+			},
+			func(t *testing.T, dir, _ string) {
+				if err := os.Remove(filepath.Join(dir, "..data")); err != nil {
+					t.Fatal(err)
+				}
+				symlinkOrSkip(t, "v2", filepath.Join(dir, "..data"))
+			}},
+		{"link into another directory",
+			func(t *testing.T, dir, path string) {
+				if err := os.Mkdir(filepath.Join(dir, "elsewhere"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				writePolicyFile(t, filepath.Join(dir, "elsewhere", "live.yaml"), minPolicyYAML)
+				symlinkOrSkip(t, "elsewhere/live.yaml", path)
+			},
+			func(t *testing.T, dir, _ string) {
+				writePolicyFile(t, filepath.Join(dir, "elsewhere", "live.yaml"), namedPolicyYAML("new"))
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "policy.yaml")
+			tc.setup(t, dir, path)
+			h := startLoop(t, path)
+
+			tc.change(t, dir, path)
+			h.wantFired(t, "no event, no tick")
+			h.tick(t)
+			h.wantFired(t, "tick", "new")
+			h.tick(t)
+			h.wantFired(t, "second tick")
+		})
+	}
+}
+
+// TestHandleEvents_LastOfRapidReplacementsWithoutEvent: on macOS the last
+// replacement of a burst can land before the one it replaces is watched, so
+// only the earlier one has an event.
+func TestHandleEvents_LastOfRapidReplacementsWithoutEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	writePolicyFile(t, path, minPolicyYAML)
+	h := startLoop(t, path)
+
+	writePolicyFile(t, path, namedPolicyYAML("first"))
+	h.events <- fsnotify.Event{Name: path, Op: fsnotify.Create}
+	h.wantFired(t, "event, without a tick", "first")
+
+	writePolicyFile(t, path, namedPolicyYAML("last"))
+	h.wantFired(t, "no event for the last one")
+	h.tick(t)
+	h.wantFired(t, "tick", "last")
+}
+
+func TestHandleEvents_TicksWithUnchangedContent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	writePolicyFile(t, path, minPolicyYAML)
+	h := startLoop(t, path)
+
+	for _, mtime := range []time.Time{{}, time.Now().Add(time.Hour), time.Now().Add(-time.Hour)} {
+		h.tick(t)
+		replacePolicyFile(t, path, minPolicyYAML, mtime)
+		h.tick(t)
+	}
+	h.wantFired(t, "same content")
+}
+
+func TestHandleEvents_MalformedThenRecoversOnTicks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	writePolicyFile(t, path, minPolicyYAML)
+	h := startLoop(t, path)
+	ticks := func() { h.tick(t); h.tick(t) }
+
+	writePolicyFile(t, path, "not: valid: yaml: [")
+	ticks()
+	h.wantFired(t, "malformed")
+	writePolicyFile(t, path, minPolicyYAML)
+	ticks()
+	h.wantFired(t, "policy in force restored")
+	writePolicyFile(t, path, "not: valid: yaml: [")
+	ticks()
+	writePolicyFile(t, path, alternatePolicyYAML)
+	ticks()
+	h.wantFired(t, "valid replacement", "test-updated")
+}
+
+// TestHandleEvents_InitialRead: with neither an event nor a tick, the loop
+// still has to find an edit made before the watch started.
+func TestHandleEvents_InitialRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	writePolicyFile(t, path, alternatePolicyYAML)
+	ch := make(chan *Policy, 1)
+	w := &FileWatcher{
+		path:     path,
+		callback: func(p *Policy) { ch <- p },
+		applied:  []byte(minPolicyYAML),
+		done:     make(chan struct{}),
+	}
+	defer w.Close()
+	go w.handleEvents(nil, nil, nil)
+	if pol := waitForReload(t, ch, 5*time.Second); pol.Name != "test-updated" {
+		t.Errorf("callback received name=%q, want %q", pol.Name, "test-updated")
+	}
+}
+
+// TestHandleEvents_SerializesAndStops floods the loop with events and ticks
+// while the file changes. calls is deliberately unsynchronized: overlapping
+// callbacks are a data race for the race detector to report. After Close the
+// loop must return although ticks keep coming, and must not call back again.
+func TestHandleEvents_SerializesAndStops(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	writePolicyFile(t, path, minPolicyYAML)
+	calls := 0
+	w := &FileWatcher{
+		path:     path,
+		callback: func(*Policy) { calls++ },
+		applied:  []byte(minPolicyYAML),
+		done:     make(chan struct{}),
+	}
+	events, tick := make(chan fsnotify.Event), make(chan time.Time)
+	exited, stop := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(exited)
+		w.handleEvents(events, nil, tick)
+	}()
+	var senders sync.WaitGroup
+	senders.Go(func() {
+		for {
+			select {
+			case tick <- time.Time{}:
+			case <-stop:
+				return
+			}
+		}
+	})
+	senders.Go(func() {
+		for {
+			select {
+			case events <- fsnotify.Event{Name: path, Op: fsnotify.Write}:
+			case <-stop:
+				return
+			}
+		}
+	})
+	defer senders.Wait()
+	defer close(stop)
+
+	for i := range 20 {
+		writePolicyFile(t, path, namedPolicyYAML(fmt.Sprintf("v%d", i)))
+	}
+	w.Close()
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop still running 5s after Close")
+	}
+	atExit := calls
+	writePolicyFile(t, path, alternatePolicyYAML)
+	w.reload() // a tick that was already due when Close ran
+	if calls != atExit {
+		t.Errorf("%d callbacks after Close", calls-atExit)
+	}
+}
+
+// TestSameDir: directories are compared by identity, not by how the path to
+// them is spelled. An unclean path is a second spelling on every platform.
+func TestSameDir(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	respelled := b + string(filepath.Separator) + ".." + string(filepath.Separator) + "a"
+	for _, tc := range []struct {
+		name, a, b string
+		want       bool
+	}{
+		{"same path", a, a, true},
+		{"another spelling", a, respelled, true},
+		{"sibling", a, b, false},
+		{"parent", a, dir, false},
+		{"first missing", filepath.Join(dir, "none"), a, false},
+		{"second missing", a, filepath.Join(dir, "none"), false},
+	} {
+		if got := sameDir(tc.a, tc.b); got != tc.want {
+			t.Errorf("%s: sameDir(%q, %q) = %v, want %v", tc.name, tc.a, tc.b, got, tc.want)
+		}
 	}
 }
 

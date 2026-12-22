@@ -80,8 +80,8 @@ func modTimeOf(t *testing.T, path string) time.Time {
 }
 
 // waitForReload waits up to timeout for a callback on ch and fails the test
-// if nothing arrives. The timeout has to accommodate the poll fallback
-// (DefaultPollInterval = 2s) for environments where fsnotify is unavailable.
+// if nothing arrives. The timeout has to accommodate the periodic read
+// (DefaultPollInterval = 2s) for changes that produce no fsnotify event.
 func waitForReload(t *testing.T, ch <-chan *Policy, timeout time.Duration) *Policy {
 	t.Helper()
 	select {
@@ -113,7 +113,7 @@ func TestWatchFile_ReloadsOnWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5s covers worst-case poll fallback (two poll intervals + slack).
+	// 5s covers a reload by the periodic read (two intervals + slack).
 	pol := waitForReload(t, ch, 5*time.Second)
 	if pol.Name != "test-updated" {
 		t.Errorf("callback received name=%q, want %q", pol.Name, "test-updated")
@@ -269,6 +269,31 @@ func TestWatchFile_SymlinkSwap(t *testing.T) {
 		}
 		if pol := waitForReload(t, ch, 5*time.Second); pol.Name != v {
 			t.Fatalf("callback received name=%q, want %q", pol.Name, v)
+		}
+	}
+}
+
+// TestWatchFile_ChangeWithoutEvent: a policy path that links into another
+// directory changes with no event in the watched one, so a running watcher
+// has to find the change by re-reading the file.
+func TestWatchFile_ChangeWithoutEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	target := filepath.Join(t.TempDir(), "live.yaml")
+	writePolicyFile(t, target, minPolicyYAML)
+	symlinkOrSkip(t, target, path)
+
+	ch := make(chan *Policy, 4)
+	w, err := WatchFile(path, func(p *Policy) { ch <- p })
+	if err != nil {
+		t.Fatalf("WatchFile: %v", err)
+	}
+	defer w.Close()
+
+	// The first change may be picked up by the watcher's initial read.
+	for _, name := range []string{"one", "two"} {
+		writePolicyFile(t, target, namedPolicyYAML(name))
+		if pol := waitForReload(t, ch, 5*time.Second); pol.Name != name {
+			t.Fatalf("callback received name=%q, want %q", pol.Name, name)
 		}
 	}
 }

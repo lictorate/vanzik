@@ -47,7 +47,8 @@ database schema was added, removed or renamed.
   databases open unchanged.
 - The policy file reloads when its content changes, whatever its modification
   time says. `touch` without an edit no longer triggers a reload or a
-  `Policy reloaded` line.
+  `Policy reloaded` line. Besides reacting to filesystem events, the server,
+  the MCP gateway and the LLM proxy now re-read the file every 2 seconds.
 - The Python SDK's `browser-use` extra now accepts browser-use 0.4, 0.5 and
   0.11.3 or later 0.11 releases, with `mcp>=1.30.0,<2.0`. A fresh install
   selected 0.11.13 as of 2026-12-21. If you have 0.12 or 0.13, this is a

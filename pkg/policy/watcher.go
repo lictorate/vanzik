@@ -14,16 +14,19 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-// DefaultPollInterval is the fallback poll cadence used when fsnotify cannot
-// be initialised (e.g. inotify exhaustion, unsupported filesystem). fsnotify
-// is preferred because it reacts immediately to atomic-replace edits; polling
-// is bounded-latency but imposes real wall-clock delay between `kubectl
-// apply` and the server noticing the new policy.
+// DefaultPollInterval is how often the watcher re-reads the policy file.
+// fsnotify events make a reload immediate; the periodic read recovers changes
+// that produced no event, and is the only mechanism when fsnotify cannot be
+// initialised (e.g. inotify exhaustion, unsupported filesystem).
 const DefaultPollInterval = 2 * time.Second
 
 // FileWatcher watches a policy file for changes and triggers a callback.
-// It prefers event-driven fsnotify; if fsnotify fails to initialise the
-// watcher falls back to re-reading the file at DefaultPollInterval.
+// It reloads on fsnotify events and also re-reads the file every
+// DefaultPollInterval, because not every change produces an event: on macOS a
+// replacement can land before the new file is watched, and replacing a symlink
+// reports nothing; a link into another directory and a change made by another
+// host on a network mount report nothing here either. If fsnotify fails to
+// initialise, the periodic read works alone.
 //
 // A change is a change of content. Modification times are not consulted: a
 // replacement can carry the loaded file's mtime (timestamps come from a
@@ -40,9 +43,15 @@ type FileWatcher struct {
 	callback func(*Policy)
 
 	// applied is the exact content of the policy in force: the bytes that
-	// last parsed successfully. Only the watch goroutine touches it once
-	// started.
+	// last parsed successfully. Only the watch goroutine touches it, and the
+	// two fields below, once started.
 	applied []byte
+
+	// rejected is the content that last failed to parse, and readErr the last
+	// read failure. Both are kept so that the periodic read reports a problem
+	// once, not on every interval.
+	rejected []byte
+	readErr  string
 
 	done chan struct{}
 	once sync.Once
@@ -95,16 +104,19 @@ func watchFileFrom(path string, applied []byte, callback func(*Policy)) *FileWat
 	return w
 }
 
-// watchFS is the event-driven path.
+// watchFS is the event-driven path, with the periodic read alongside.
 func (w *FileWatcher) watchFS(notify *fsnotify.Watcher) {
 	defer notify.Close()
-	w.handleEvents(notify.Events, notify.Errors)
+	ticker := time.NewTicker(DefaultPollInterval)
+	defer ticker.Stop()
+	w.handleEvents(notify.Events, notify.Errors, ticker.C)
 }
 
 // handleEvents reloads on events that can change what the policy path reads,
-// until the watcher or a channel is closed. Several events per edit are
+// and on every tick, until the watcher or an fsnotify channel is closed. One
+// loop does both, so reloads never overlap. Several events per edit are
 // normal; reload ignores the ones that left the content as it was.
-func (w *FileWatcher) handleEvents(events <-chan fsnotify.Event, errs <-chan error) {
+func (w *FileWatcher) handleEvents(events <-chan fsnotify.Event, errs <-chan error, tick <-chan time.Time) {
 	// Resolve the entries before reading: a link replaced in between is one
 	// of them, so its event is still handled. The read itself picks up an
 	// edit made between the caller's read and the start of the watch, which
@@ -116,6 +128,12 @@ func (w *FileWatcher) handleEvents(events <-chan fsnotify.Event, errs <-chan err
 		select {
 		case <-w.done:
 			return
+
+		case <-tick:
+			// The missed change may have been to a link, so the entries can
+			// be out of date too.
+			entries = policyEntries(w.path)
+			w.reload()
 
 		case ev, ok := <-events:
 			if !ok {
@@ -187,7 +205,7 @@ func policyEntries(path string) map[string]bool {
 			cur = filepath.Dir(cur)
 			continue
 		}
-		if strings.EqualFold(cur, dir) {
+		if sameDir(cur, dir) {
 			entries[strings.ToLower(name)] = true
 		}
 		next := filepath.Join(cur, name)
@@ -211,8 +229,21 @@ func policyEntries(path string) map[string]bool {
 	return entries
 }
 
-// poll is the fallback path used when fsnotify is unavailable. It re-reads
-// the file at DefaultPollInterval.
+// sameDir reports whether two paths name the same directory. The spelling can
+// differ: on Windows a link target may use 8.3 short names (RUNNER~1).
+func sameDir(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	return err == nil && os.SameFile(ai, bi)
+}
+
+// poll is the path used when fsnotify is unavailable: the periodic read alone.
 func (w *FileWatcher) poll() {
 	ticker := time.NewTicker(DefaultPollInterval)
 	defer ticker.Stop()
@@ -230,21 +261,29 @@ func (w *FileWatcher) poll() {
 // reload reads the file, returns early if its content is what is already in
 // force, and otherwise parses those same bytes and invokes the callback.
 // Parse errors are logged but do not tear the watcher down, and leave applied
-// alone: the last good policy stays in force until valid content appears.
+// alone: the last good policy stays in force until valid content appears. The
+// same failure is logged once until the file reads or parses differently.
 func (w *FileWatcher) reload() {
 	data, err := readWithRetry(w.path)
 	if err != nil {
-		// A file that is gone may be mid-replace; its Create follows.
-		if !errors.Is(err, fs.ErrNotExist) {
+		// A file that is gone may be mid-replace; a later reload finds it.
+		if !errors.Is(err, fs.ErrNotExist) && err.Error() != w.readErr {
+			w.readErr = err.Error()
 			log.Printf("Policy reload failed: %v", err)
 		}
 		return
 	}
+	w.readErr = ""
 	if bytes.Equal(data, w.applied) {
+		w.rejected = nil
+		return
+	}
+	if w.rejected != nil && bytes.Equal(data, w.rejected) {
 		return
 	}
 	pol, err := parsePolicyBytes(data)
 	if err != nil {
+		w.rejected = data
 		log.Printf("Policy reload failed: %v", err)
 		return
 	}
@@ -254,7 +293,7 @@ func (w *FileWatcher) reload() {
 		return
 	default:
 	}
-	w.applied = data
+	w.applied, w.rejected = data, nil
 	// safeCallback keeps a panicking callback from killing the watcher
 	// goroutine. FilePolicyProvider.onPolicyChange also wraps each
 	// consumer; this guards direct WatchFile callers.
@@ -267,8 +306,7 @@ func (w *FileWatcher) reload() {
 // can leave the destination briefly locked, so a reload's open-for-read racing
 // it returns ERROR_SHARING_VIOLATION; on any platform the file can momentarily
 // vanish mid-replace (ENOENT). Without a retry the failing read is swallowed
-// and — on the event-driven fsnotify path, which has no periodic tick — the
-// change is lost until the next unrelated event, which may never come.
+// and the change waits for the next event or periodic read.
 //
 // The retry budget is tiny, spent solely on the rare failure path, and runs on
 // the watcher's background goroutine — it never touches the proxy's request
