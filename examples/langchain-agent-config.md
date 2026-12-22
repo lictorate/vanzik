@@ -13,14 +13,14 @@ var).
 >   still accepted but `base_url=` is the documented form.
 > - The `langchain` extra in
 >   [`plugins/python/pyproject.toml`](../plugins/python/pyproject.toml)
->   pins `langchain>=0.3,<2.0` and `langchain-core>=0.3,<2.0`;
+>   pins `langchain>=1.3.9,<2.0` and `langchain-core>=1.3.3,<2.0`;
 >   langchain 1.2.x and langchain-core 1.3.x were the current releases
 >   when this example was verified.
 
 ## Prerequisites
 
 - Python 3.10+
-- `pip install "langchain>=0.3,<2.0" "langchain-openai>=0.2"`
+- `pip install "langchain>=1.3.9,<2.0" "langchain-openai>=1.1.14"`
 - A valid `OPENAI_API_KEY` (the proxy forwards it verbatim)
 - Two `vanzik` binaries on `PATH`:
 
@@ -53,7 +53,7 @@ synthetic refusal.
    `plugins/python/pyproject.toml`):
 
    ```bash
-   pip install "langchain>=0.3,<2.0" "langchain-openai>=0.2"
+   pip install "langchain>=1.3.9,<2.0" "langchain-openai>=1.1.14"
    ```
 
 2. **Generate Vanzik's API key:**

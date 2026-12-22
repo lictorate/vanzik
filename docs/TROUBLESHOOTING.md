@@ -61,13 +61,9 @@ vanzik server --base-url https://guard.example.com ...
 vanzik server --policy ./my-policy.yaml --watch ...
 ```
 
-**Likely cause (b):** the file's mtime did not change. The watcher reacts to fsnotify events on the file's directory, and falls back to polling `os.Stat(path).ModTime()` every 2s (`pkg/policy/watcher.go` `DefaultPollInterval`) only when fsnotify can't start. Either way a reload happens only when the mtime has advanced. If you edited through a tool that preserves mtime, touch the file:
+**Likely cause (b):** the server can't see the new content yet. Filesystem events make a reload immediate, and the server also re-reads the `--policy` path every 2s to recover changes that produced no event, such as an edit to a file in another directory that the path links to. Both depend on what the server's host reads at that path: a network mount can keep serving cached content after another host has changed the file. Compare the file from the server's host (or inside its container) with your edit. The file's modification time doesn't matter, and `touch` doesn't force a reload: only a change of content does.
 
-```bash
-touch configs/default.yaml
-```
-
-**Likely cause (c):** your edit is syntactically invalid. Parse errors are logged but do **not** halt the watcher — the old policy keeps serving. Check the server log for `Policy reload failed:` and run `vanzik validate --policy configs/default.yaml` to pinpoint the error.
+**Likely cause (c):** your edit is syntactically invalid. Parse errors are logged (once per broken version, not on every re-read) but do **not** halt the watcher — the old policy keeps serving. Check the server log for `Policy reload failed:` and run `vanzik validate --policy configs/default.yaml` to pinpoint the error.
 
 ---
 

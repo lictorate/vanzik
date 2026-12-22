@@ -1,5 +1,5 @@
 # Build stage
-# Must stay >= the `go` directive in go.mod (go1.26.11), the minimum toolchain,
+# Must stay >= the `go` directive in go.mod (go1.26.12), the minimum toolchain,
 # which carries the stdlib fixes govulncheck gates on — see that file for the
 # advisory list. A builder older than that minimum still works (Go downloads the
 # required toolchain) but silently adds a download to every image build, so keep
@@ -12,7 +12,10 @@
 # target (TARGETOS/TARGETARCH, set by BuildKit for each `--platform`). Every
 # dependency is pure Go, so CGO stays off and a multi-arch image needs no CPU
 # emulation. A plain `docker build` targets the host.
-FROM --platform=$BUILDPLATFORM golang:1.26.11-alpine@sha256:ae52b5bc6ed045a9ed26ab03dc19327a802a9cc9aa8b27ed57f5c6b60579b0bb AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.12-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
+
+# Nothing from this image ships, only the binaries built in it.
+RUN apk --no-cache upgrade
 
 WORKDIR /app
 COPY go.mod go.sum* ./
@@ -33,13 +36,14 @@ RUN for b in vanzik vanzik-mcp-gateway vanzik-llm-proxy; do \
     done
 
 # Runtime stage
-FROM alpine:3.22@sha256:2e0b81d60597f449baa56dc25d355367869d2dca4cd57e866f1e2b52af3eb55f
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f AS runtime
 
-# The pinned base image predates the fixes for CVE-2026-4738 (zlib 1.4-r0) and
-# CVE-2026-95692, -107496, -95691, -88823 and -88822 (libssl3 and libcrypto3
-# 3.5.9-r1). Drop the `apk upgrade` once a base-image digest ships zlib 1.4-r0
-# and OpenSSL 3.5.9-r1 or later.
-RUN apk --no-cache upgrade zlib libssl3 libcrypto3 \
+# The pinned base image lags the fixes already in its branch's repository, so
+# upgrade every installed package rather than keep a list of them. Docker
+# caches this layer like any other: a rebuild on a machine that has it reuses
+# the old packages. Pass `--no-cache-filter runtime` to run this stage again
+# and keep the Go build cached; `make docker` and the CI builds do.
+RUN apk --no-cache upgrade \
     && apk --no-cache add ca-certificates \
     && addgroup -S vanzik \
     && adduser -S -G vanzik -u 10001 vanzik \

@@ -85,7 +85,7 @@ The enforcement server initiates only the connections the operator configured: t
 
 ### Supply chain — checked in CI
 
-`govulncheck` (reachability-based) and `pkg/depaudit` (live OSV.dev per pinned version plus a curated performance-regression registry) gate every push. Python extras are version ranges and Go pseudo-versions are not point-queryable, so those are registry-only; transitive npm packages are covered only by the advisory `npm audit` job. See `pkg/depaudit/advisories.md`.
+`govulncheck` (reachability-based) and `pkg/depaudit` (live OSV.dev per pinned version plus a curated performance-regression registry) gate every push. Python extras are version ranges and Go pseudo-versions are not point-queryable, so those are registry-only; transitive npm packages are covered by the `npm audit` step, which blocks on high and critical findings. See `pkg/depaudit/advisories.md`.
 
 ## Trust boundaries in one picture
 

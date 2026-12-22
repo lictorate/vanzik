@@ -95,7 +95,7 @@ There isn't one. There is **one API key** — anyone with it has full access to 
 
 ### Can I edit policies from the dashboard?
 
-No. Policies are YAML files; edit them on disk — the server hot-reloads on change (fsnotify events, with a 2 s mtime poll as fallback). A dashboard-side policy editor is on the roadmap.
+No. Policies are YAML files; edit them on disk — the server hot-reloads on change (filesystem events, plus a re-read every 2 s to recover missed ones). A dashboard-side policy editor is on the roadmap.
 
 ### Does Vanzik support streaming responses / LLM output filtering?
 

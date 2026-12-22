@@ -312,7 +312,7 @@ Two additional binaries enforce at the wire. Both reach `vanzik server` at `--gu
 ## Using Docker
 
 ```bash
-docker build -t vanzik:latest .
+docker build --no-cache-filter runtime -t vanzik:latest .   # re-applies OS package updates
 
 # The API key is required: without it the server binds 127.0.0.1 inside
 # the container and the published port is unreachable.
@@ -348,10 +348,12 @@ Policies are YAML files in `configs/`. See the included examples:
 
 ### Policy Hot-Reload
 
-Policy edits take effect without a restart: the server always watches the
-`--policy` file (fsnotify, falling back to a 2 s modification-time poll
-where fsnotify isn't available). `--watch` only adds a log line for each
-reload:
+Changes to the enforcement rules take effect without a restart: the server
+always watches the `--policy` file. Filesystem events make a reload
+immediate, and the server also re-reads the file every 2 s to recover changes
+that produced no event. The `notifications:` and `proxy:` settings are read at
+startup, so changing them needs a restart. `--watch` only adds a log line for
+each reload:
 
 ```bash
 vanzik server --policy configs/default.yaml --watch

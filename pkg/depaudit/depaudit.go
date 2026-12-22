@@ -88,10 +88,10 @@ type Dependency struct {
 type Finding struct {
 	Dependency
 	Latest     string    // best-effort; populated only when online lookup is enabled
-	Safe       bool      // false ⇒ fails the gate
+	Safe       bool      // false ⇒ fails the gate; true ⇒ nothing known against it, see OSVChecked
 	Reason     string    // human-readable explanation for the report
 	Advisory   *Advisory // the matched registry advisory when Safe is false
-	Source     string    // what flagged it: "registry" | "osv.dev"
+	Source     string    // what flagged it: "registry" | "osv.dev" | "constraint"
 	Reference  string    // advisory URL for the report
 	OSVChecked bool      // true ⇒ current version was cross-checked live against OSV.dev
 	note       string    // non-gating note (e.g. a known issue with no fix yet)
@@ -192,6 +192,14 @@ func EvaluateWithOptions(deps []Dependency, reg *Registry, opts Options) []Findi
 	for _, d := range deps {
 		f := Finding{Dependency: d, Safe: true}
 
+		// No version satisfies a contradictory range, so there is nothing an
+		// advisory could match and nothing to call safe.
+		if d.Constraint && parseConstraint(d.Current).empty() {
+			f.Safe = false
+			f.Source = "constraint"
+			f.Reason = "constraint is contradictory: no version satisfies it, so nothing was checked"
+		}
+
 		// 1. Curated registry (offline; security + performance).
 		for i := range reg.Advisories {
 			a := &reg.Advisories[i]
@@ -215,6 +223,12 @@ func EvaluateWithOptions(deps []Dependency, reg *Registry, opts Options) []Findi
 			f.Source = "registry"
 			f.Reference = a.Reference
 			f.Reason = fmt.Sprintf("%s %s — %s Fixed in %s; upgrade resolves it.", a.Kind, a.ID, a.Summary, fix)
+			if d.Constraint {
+				if un := parseConstraint(d.Current).unparsed; len(un) > 0 {
+					f.Reason = fmt.Sprintf("%s %s — %s Fixed in %s; the constraint may rule the fix out (unsupported: %s).",
+						a.Kind, a.ID, a.Summary, fix, strings.Join(un, ", "))
+				}
+			}
 			break
 		}
 
@@ -247,7 +261,7 @@ func EvaluateWithOptions(deps []Dependency, reg *Registry, opts Options) []Findi
 		if f.Safe {
 			f.Reason = safeReason(d, f.Latest, f.OSVChecked)
 			if f.note != "" {
-				f.Reason += " (" + f.note + ")"
+				f.Reason = f.note + "; no upgrade resolves it"
 			}
 		}
 		out = append(out, f)
@@ -313,12 +327,14 @@ func constraintAffected(spec string, a *Advisory) (bool, string) {
 		if !ok {
 			continue
 		}
-		// Affected interval [intro, fix) overlaps allowed [floor, ceil)?
-		lo := maxVersion(intro, iv.floor)
-		overlap := cmpVersion(lo, fix) < 0 && iv.below(lo)
-		// Can the constraint install the fix (is fix inside the allowed range)?
-		fixReachable := cmpVersion(fix, iv.floor) >= 0 && iv.below(fix)
-		if overlap && !fixReachable {
+		// Does the constraint allow a version in the affected [intro, fix)?
+		affected, some := iv.lowestFrom(intro)
+		if !some || cmpVersion(affected.version, fix) >= 0 {
+			continue
+		}
+		// Does it allow the fix, or a version after it? An unsupported clause
+		// was left out of iv and could rule that out, so it counts as no.
+		if _, reachable := iv.lowestFrom(fix); !reachable || len(iv.unparsed) > 0 {
 			return true, r.Fixed
 		}
 	}
@@ -400,61 +416,132 @@ func cmpVersion(a, b version) int {
 	}
 }
 
-func maxVersion(a, b version) version {
-	if cmpVersion(a, b) >= 0 {
-		return a
-	}
-	return b
-}
-
-// interval models a PEP 508 / npm constraint as [floor, ceil) with an optional
-// inclusive upper bound (<=).
+// interval models a PEP 508 / npm constraint: the intersection of its bounds,
+// minus the versions its != clauses exclude.
 type interval struct {
-	floor        version
-	ceil         version
-	hasCeil      bool
-	ceilInclusiv bool
+	floor       version
+	floorStrict bool // >, not >=
+	ceil        version
+	hasCeil     bool
+	ceilStrict  bool // <, not <=
+	excluded    []exclusion
+	unparsed    []string // clauses this model does not cover, e.g. ~= or ^
 }
 
-// below reports whether v is within the upper bound of the interval.
-func (iv interval) below(v version) bool {
-	if !iv.hasCeil {
-		return true
+// exclusion is one != clause: a single version, or with prefix set (!=2.1.*)
+// every version that starts with it.
+type exclusion struct {
+	version
+	prefix bool
+}
+
+// atLeast and atMost narrow the interval. Of two bounds the tighter one wins,
+// and at the same version the strict one.
+func (iv *interval) atLeast(v version, strict bool) {
+	switch c := cmpVersion(v, iv.floor); {
+	case c > 0:
+		iv.floor, iv.floorStrict = v, strict
+	case c == 0:
+		iv.floorStrict = iv.floorStrict || strict
 	}
-	c := cmpVersion(v, iv.ceil)
-	if iv.ceilInclusiv {
-		return c <= 0
+}
+
+func (iv *interval) atMost(v version, strict bool) {
+	c := -1
+	if iv.hasCeil {
+		c = cmpVersion(v, iv.ceil)
 	}
-	return c < 0
+	switch {
+	case c < 0:
+		iv.ceil, iv.hasCeil, iv.ceilStrict = v, true, strict
+	case c == 0:
+		iv.ceilStrict = iv.ceilStrict || strict
+	}
+}
+
+// point is a version, or with after set the position just above it. There is
+// no lowest version above 1.0, so ">1.0" starts at such a position.
+type point struct {
+	version
+	after bool
+}
+
+// lowestFrom returns the lowest point at or above v that the constraint
+// allows, and false if it allows none.
+func (iv interval) lowestFrom(v version) (point, bool) {
+	p := point{version: v}
+	if c := cmpVersion(iv.floor, v); c >= 0 {
+		p = point{iv.floor, iv.floorStrict}
+	}
+	for moved := true; moved; {
+		moved = false
+		for _, ex := range iv.excluded {
+			switch {
+			case ex.prefix && cmpVersion(p.version, ex.version) >= 0:
+				// !=2.1.* excludes [2.1, 2.2).
+				next := version{nums: append([]int(nil), ex.nums...)}
+				next.nums[len(next.nums)-1]++
+				if cmpVersion(p.version, next) < 0 {
+					p, moved = point{version: next}, true
+				}
+			case !ex.prefix && !p.after && cmpVersion(p.version, ex.version) == 0:
+				p.after, moved = true, true
+			}
+		}
+	}
+	if iv.hasCeil {
+		c := cmpVersion(p.version, iv.ceil)
+		if c > 0 || c == 0 && (iv.ceilStrict || p.after) {
+			return point{}, false
+		}
+	}
+	return p, true
+}
+
+// allows reports whether the constraint admits exactly v.
+func (iv interval) allows(v version) bool {
+	p, ok := iv.lowestFrom(v)
+	return ok && !p.after && cmpVersion(p.version, v) == 0
+}
+
+// empty reports whether the constraint admits no version at all.
+func (iv interval) empty() bool {
+	_, ok := iv.lowestFrom(version{nums: []int{0}})
+	return !ok
 }
 
 func parseConstraint(spec string) interval {
-	zero, _ := parseVersion("0")
-	iv := interval{floor: zero}
+	iv := interval{floor: version{nums: []int{0}}}
 	for _, part := range strings.Split(spec, ",") {
-		part = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(part), "^~"))
-		switch {
-		case strings.HasPrefix(part, ">="):
-			if v, ok := parseVersion(part[2:]); ok {
-				iv.floor = maxVersion(iv.floor, v)
-			}
-		case strings.HasPrefix(part, "<="):
-			if v, ok := parseVersion(part[2:]); ok {
-				iv.ceil, iv.hasCeil, iv.ceilInclusiv = v, true, true
-			}
-		case strings.HasPrefix(part, "=="):
-			if v, ok := parseVersion(part[2:]); ok {
-				iv.floor = v
-				iv.ceil, iv.hasCeil, iv.ceilInclusiv = v, true, true
-			}
-		case strings.HasPrefix(part, ">"):
-			if v, ok := parseVersion(part[1:]); ok {
-				iv.floor = maxVersion(iv.floor, v)
-			}
-		case strings.HasPrefix(part, "<"):
-			if v, ok := parseVersion(part[1:]); ok {
-				iv.ceil, iv.hasCeil, iv.ceilInclusiv = v, true, false
-			}
+		part = strings.TrimSpace(part)
+		if part == "" || part == "*" {
+			continue
+		}
+		num := strings.TrimLeft(part, "<>=!~^")
+		op := part[:len(part)-len(num)]
+		num, prefix := strings.CutSuffix(strings.TrimSpace(num), ".*")
+		v, ok := parseVersion(num)
+		// Pre-releases order differently in each ecosystem, so a bound on one
+		// is not evaluated.
+		if !ok || num == "" || v.pre != "" || (prefix && op != "!=") {
+			op = ""
+		}
+		switch op {
+		case ">=":
+			iv.atLeast(v, false)
+		case ">":
+			iv.atLeast(v, true)
+		case "<=":
+			iv.atMost(v, false)
+		case "<":
+			iv.atMost(v, true)
+		case "==":
+			iv.atLeast(v, false)
+			iv.atMost(v, false)
+		case "!=":
+			iv.excluded = append(iv.excluded, exclusion{v, prefix})
+		default:
+			iv.unparsed = append(iv.unparsed, part)
 		}
 	}
 	return iv
@@ -551,10 +638,11 @@ func parsePyproject(path string) ([]Dependency, error) {
 			if !ok || name == "vanzik" { // skip self-referential extras
 				continue
 			}
-			if seen[name] {
+			// Extras may constrain one package differently; audit each range.
+			if seen[name+spec] {
 				continue
 			}
-			seen[name] = true
+			seen[name+spec] = true
 			scope := "build"
 			if section == "project.optional-dependencies" {
 				scope = "optional:" + extra
@@ -728,11 +816,25 @@ func safeReason(d Dependency, latest string, osvChecked bool) string {
 		sec = "no known security or performance advisory in the registry"
 	}
 
+	if _, ok := parseVersion(d.Current); !ok && !d.Constraint {
+		return fmt.Sprintf("version not evaluated (unsupported: %s), so nothing was checked", d.Current)
+	}
 	if d.Constraint {
-		if latest == "" {
-			return "allowed range carries " + sec
+		// queryOSV skips ranges, so only the registry was consulted.
+		sec += "; ranges are not checked against OSV.dev"
+		iv := parseConstraint(d.Current)
+		lv, ok := parseVersion(latest)
+		switch {
+		case len(iv.unparsed) > 0:
+			return fmt.Sprintf("constraint not fully evaluated (unsupported: %s); the registry check is incomplete; ranges are not checked against OSV.dev",
+				strings.Join(iv.unparsed, ", "))
+		case latest == "" || !ok:
+			return "allowed range has " + sec
+		case iv.allows(lv):
+			return fmt.Sprintf("constraint permits the latest (%s); %s", latest, sec)
+		default:
+			return fmt.Sprintf("constraint excludes the latest (%s); %s", latest, sec)
 		}
-		return fmt.Sprintf("constraint permits the latest (%s); %s", latest, sec)
 	}
 	if latest == "" {
 		return "pinned version has " + sec
@@ -741,6 +843,9 @@ func safeReason(d Dependency, latest string, osvChecked bool) string {
 	lv, ok2 := parseVersion(latest)
 	if ok && ok2 && cmpVersion(cur, lv) >= 0 {
 		return "on the latest version; " + sec
+	}
+	if !osvChecked {
+		return fmt.Sprintf("behind latest (%s); %s; not checked against OSV.dev", latest, sec)
 	}
 	return fmt.Sprintf("behind latest (%s) but the gap has %s; safe to defer", latest, sec)
 }

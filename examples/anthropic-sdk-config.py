@@ -3,7 +3,7 @@ Vanzik LLM API Proxy — Anthropic Python SDK example.
 
 Setup (Anthropic's base URL has no /v1 suffix: the SDK appends
 /v1/messages itself):
-  pip install "anthropic>=0.40"
+  pip install "anthropic>=0.87.0"
   export ANTHROPIC_API_KEY=sk-ant-...              # your real Anthropic key
   export ANTHROPIC_BASE_URL=http://127.0.0.1:8081  # the proxy — NO /v1
 
@@ -45,7 +45,7 @@ try:
 except ImportError:  # pragma: no cover - guidance only
     sys.stderr.write(
         "anthropic-sdk-config.py: the 'anthropic' package is not installed.\n"
-        "Install it with:  pip install 'anthropic>=0.40'\n"
+        "Install it with:  pip install 'anthropic>=0.87.0'\n"
     )
     sys.exit(2)
 

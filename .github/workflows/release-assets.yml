@@ -69,7 +69,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.26.11'   # keep in step with go.mod's go directive and ci.yml
+          go-version: '1.26.12'   # keep in step with go.mod's go directive and ci.yml
           cache-dependency-path: src/go.sum
 
       # build-release.sh refuses a --version that differs from the version
@@ -138,62 +138,84 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
-      # Scan before anything is pushed, so a failing scan stops the release.
-      # arm64 uses the same pinned Alpine base and packages, so the amd64
-      # image is representative.
-      - name: Build the amd64 image for scanning
-        run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --file tooling/Dockerfile \
-            --build-arg COMMIT="$(git -C src rev-parse --short HEAD)" \
-            --load -t vanzik:scan src
-
-      - name: Scan the image for vulnerabilities
-        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
-        with:
-          image: vanzik:scan
-          fail-build: true
-          severity-cutoff: high
-          only-fixed: true
-          output-format: table
-          config: tooling/.grype.yaml
-          grype-version: v0.121.0
-
+      # One build makes the image that is scanned and the image that is
+      # published: it goes to an OCI layout on disk, the scans read that layout
+      # and the push copies it, so nothing is rebuilt in between.
+      #
       # The Dockerfile cross-compiles in a builder on the runner's own
-      # platform, so the arm64 image needs no emulation. Only the newest
-      # release moves :latest, so backfilling an older tag never rolls
-      # `docker pull ...:latest` users back.
-      - name: Build and push
-        id: push
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # platform, so the arm64 image needs no emulation.
+      # --no-cache-filter re-runs the OS package upgrade.
+      - name: Build the image
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vanzik"
-          version="${TAG#v}"
-          tags=(--tag "$image:$version")
-          latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
-          if [ "$latest" = "$TAG" ]; then
-            tags+=(--tag "$image:latest")
-          fi
           source="https://github.com/$GITHUB_REPOSITORY"
           description="Vanzik, the firewall for AI agents"
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
             --file tooling/Dockerfile \
+            --no-cache-filter runtime \
             --build-arg COMMIT="$(git -C src rev-parse --short HEAD)" \
             --label "org.opencontainers.image.source=$source" \
-            --label "org.opencontainers.image.version=$version" \
+            --label "org.opencontainers.image.version=${TAG#v}" \
             --label "org.opencontainers.image.licenses=Apache-2.0" \
             --label "org.opencontainers.image.description=$description" \
             --annotation "index:org.opencontainers.image.source=$source" \
             --annotation "index:org.opencontainers.image.description=$description" \
             --annotation "index:org.opencontainers.image.licenses=Apache-2.0" \
-            "${tags[@]}" \
-            --metadata-file metadata.json \
-            --push src
+            --output type=oci,dest=image,tar=false src
+
+      # Grype reads one platform per layout. The copies keep each platform's
+      # manifest digest, which covers its config and layers.
+      - name: Split the image by architecture for scanning
+        run: |
+          for arch in amd64 arm64; do
+            skopeo copy --preserve-digests --override-os linux --override-arch "$arch" \
+              oci:image "oci:scan-$arch"
+          done
+
+      # Scan before anything is pushed, so a failing scan stops the release.
+      # Each architecture installs its own OS packages, so scan both.
+      - name: Scan the amd64 image for vulnerabilities
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: oci-dir:scan-amd64
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
+          config: tooling/.grype.yaml
+          grype-version: v0.124.0
+
+      - name: Scan the arm64 image for vulnerabilities
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: oci-dir:scan-arm64
+          fail-build: true
+          severity-cutoff: high
+          only-fixed: true
+          output-format: table
+          config: tooling/.grype.yaml
+          grype-version: v0.124.0
+
+      # --preserve-digests fails the copy rather than change a manifest; --all
+      # includes both platforms and the build attestations. Only the newest
+      # release moves :latest, so backfilling an older tag never rolls
+      # `docker pull ...:latest` users back.
+      - name: Push the scanned image
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/vanzik"
+          tags=("${TAG#v}")
+          latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          if [ "$latest" = "$TAG" ]; then
+            tags+=(latest)
+          fi
+          for tag in "${tags[@]}"; do
+            skopeo copy --all --preserve-digests --digestfile digest oci:image "docker://$image:$tag"
+          done
           echo "image=$image" >> "$GITHUB_OUTPUT"
-          echo "digest=$(jq -r '."containerimage.digest"' metadata.json)" >> "$GITHUB_OUTPUT"
+          echo "digest=$(cat digest)" >> "$GITHUB_OUTPUT"
 
       - name: Sign build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

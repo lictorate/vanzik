@@ -16,19 +16,21 @@ The MCP Gateway and the LLM API Proxy are the **hero** integration paths — the
 
 ## Compatibility Matrix
 
-The version pins live in [`plugins/python/pyproject.toml`](../plugins/python/pyproject.toml) under `[project.optional-dependencies]`. The CI `integration-tests` job runs each adapter against the real upstream package (the newest release inside each pin) on every push and PR, and on a weekly cron (Monday 06:00 UTC), so a breaking upstream release surfaces before a customer hits it. Each leg runs the framework's `test_real_*` suite and its `test_at_*` suite (a real agent loop end to end); the langchain leg also drives the real `vanzik-llm-proxy` binary (`test_at_llm_proxy_e2e.py`), the `mcp` leg drives the Python MCP gateway adapter against a real stdio MCP server, and the `openai-agents` leg drives a real `Agent` + `Runner` loop with an offline fake model (no API key). The advisory `python-extras-all` job installs `.[all,dev]` into a fresh environment, runs `pip check`, and runs the whole Python suite, so an extras set that stops resolving — or resolves to an unsupported framework version — shows up.
+The version pins live in [`plugins/python/pyproject.toml`](../plugins/python/pyproject.toml) under `[project.optional-dependencies]`. The CI `integration-tests` job runs each adapter against the real upstream package (the newest release inside each pin) on every push and PR, and on a weekly cron (Monday 06:00 UTC), so a breaking upstream release surfaces before a customer hits it. Each leg runs the framework's `test_real_*` suite and its `test_at_*` suite (a real agent loop end to end); the langchain leg also drives the real `vanzik-llm-proxy` binary (`test_at_llm_proxy_e2e.py`), the `mcp` leg drives the Python MCP gateway adapter against this project's own stub MCP server over stdio (it does not import the MCP SDK), and the `openai-agents` leg drives a real `Agent` + `Runner` loop with an offline fake model (no API key). The `python-extras-all` job installs `.[all,dev]` into a fresh environment, runs `pip check`, and runs the whole Python suite, so an extras set that stops resolving — or resolves to an unsupported framework version — shows up.
 
 | Vanzik | LangChain | CrewAI | browser-use | MCP | OpenAI Agents SDK |
 |---|---|---|---|---|---|
+| 2.1.1 | `langchain >=1.3.9,<2.0`, `langchain-core >=1.3.3,<2.0` | `crewai >=1.0,<2.0` | `browser-use >=0.4,<0.12` without 0.6.0–0.11.2, `mcp >=1.30.0,<2.0`, `playwright >=1.40` | `mcp >=1.30.0,!=2.0.*,!=2.1.*,<3.0` | `openai-agents >=0.3.3,<1.0` |
+| 2.1.0 | `langchain >=1.3.9,<2.0`, `langchain-core >=1.3.3,<2.0` | `crewai >=1.0,<2.0` | `browser-use >=0.4,<1.0`, `playwright >=1.40` | `mcp >=1.28.1,<3.0` | `openai-agents >=0.3.3,<1.0` |
 | 2.0.x | `langchain >=0.3,<2.0`, `langchain-core >=0.3,<2.0` | `crewai >=1.0,<2.0` | `browser-use >=0.4,<1.0`, `playwright >=1.40` | `mcp >=0.9,<3.0` | `openai-agents >=0.3.3,<1.0` |
 | 1.4.x | `langchain >=0.3,<2.0`, `langchain-core >=0.3,<2.0` | `crewai >=1.0,<2.0` | `browser-use >=0.4,<1.0`, `playwright >=1.40` | `mcp >=0.9,<3.0` | `openai-agents >=0.3.3,<1.0` |
 | 1.2.x – 1.3.x | `langchain >=0.3,<2.0`, `langchain-core >=0.3,<2.0` | `crewai >=1.0,<2.0` | `browser-use >=0.4,<1.0`, `playwright >=1.40` | `mcp >=0.9,<3.0` | — |
 | 0.5.x – 1.1.x | `langchain >=0.3,<2.0`, `langchain-core >=0.3,<2.0` | `crewai >=0.80,<2.0` | `browser-use >=0.4,<1.0`, `playwright >=1.40` | `mcp >=0.9,<2.0` | — |
 | 0.4.x | `>=0.1` (no upper bound — silent rot) | `>=0.1` | `>=0.1` (`goto` only) | wire protocol `2024-11-05` | — |
 
-The floors cover the API surface Vanzik's adapters were built and hardened against (LangChain 0.3+'s split `langchain-core` package, CrewAI 1.0+ — see below — and browser-use 0.4+'s stable Page surface). Each ceiling sits at the next upstream major, so a new major can't install until it has been verified. As of 2026-09-24, the newest LangChain (1.x), CrewAI (1.x), browser-use (0.x) and MCP (2.x) releases are inside their pins.
+The floors cover the API surface Vanzik's adapters were built and hardened against (LangChain 0.3+'s split `langchain-core` package, CrewAI 1.0+ — see below — and browser-use 0.4+'s stable Page surface). Each ceiling sits at the next upstream major, so a new major can't install until it has been verified; browser-use is held lower, for the reason below. As of 2026-12-21, the newest LangChain (1.x), CrewAI (1.x) and MCP (2.x) releases are inside their pins, and the newest browser-use (1.0) is not.
 
-**`pip install vanzik[all]`** resolves, as of 2026-09-24, to crewai 1.15, browser-use 0.11, langchain 1.4, mcp 1.28 and pydantic 2.12, and `pip check` is clean. The newest browser-use (0.13) pins `mcp==2.1.1` and `pydantic>=2.13`, which conflict with crewai 1.x, so pip picks an older browser-use; every adapter suite passes on that set.
+**`pip install vanzik[all]`** resolves, as of 2026-12-21 on Python 3.11, to crewai 1.15, browser-use 0.11, langchain 1.7, mcp 1.30, openai-agents 0.20 and pydantic 2.14, and `pip check` is clean. crewai 1.x needs `mcp<2` and `openai<3`, so pip picks the newest openai-agents that fits; every adapter suite passes on that set.
 
 ### Pinning rationale
 
@@ -36,8 +38,8 @@ Upper bounds exist because a bare `>=0.1` floor allows silent rot when framework
 
 - **LangChain** moved from a single `langchain` package on 0.1 to a split `langchain-core` (Runnable protocol) + `langchain` (agents / chains) on 0.3. LangChain has since reached 1.x, which the `<2.0` ceiling already admits and CI installs today; 2.0 gets re-verified before the ceiling moves.
 - **CrewAI** moved its `BaseTool` to inherit from `langchain_core.runnables.Runnable` around 0.80, exposing the modern `invoke` / `ainvoke` / `stream` / `batch` surface. The floor is **1.0**: on 0.19x a crew kickoff dispatches agent tool calls through a path the adapter does not wrap (the tool runs with no `/v1/check` call), so the adapter refuses CrewAI below 1.0 with an `ImportError` instead of returning tools that look gated but aren't.
-- **browser-use** 0.4 is the first release where the `Browser` / `Page` API stabilised enough that we could write a strict allowlist against it. Earlier versions reshape the page proxy across minor releases.
-- **MCP** Python SDK (`mcp` on PyPI): the ceiling is `<3.0`; the adapter's suite and the gateway end-to-end suite pass on mcp 2.2.0 (and 2.1.1). 1.x stays supported.
+- **browser-use** 0.4 is the first release where the `Browser` / `Page` API stabilised enough that we could write a strict allowlist against it. Earlier versions reshape the page proxy across minor releases. The range is `>=0.4,!=0.6.*,!=0.7.*,!=0.8.*,!=0.9.*,!=0.10.*,!=0.11.0,!=0.11.1,!=0.11.2,<0.12`. Releases 0.6.0 through 0.11.2 pin a version of aiohttp, and 0.12.0 through 0.13.14 pin versions of mcp, anyio, Pillow and pypdf, that have known advisories; 1.0 is a rewrite the adapter does not support. Installing the extra therefore moves browser-use 0.12 or 0.13 down to 0.11.13, and 0.6.0–0.11.2 up to it; code that uses a newer browser-use API directly needs its own environment. The extra also requires `mcp<2`: browser-use's own MCP client and server fail on MCP SDK 2.x (they use names that 2.0 changed), although the package imports if `pydantic-settings` is installed. The adapter itself does not use them. browser-use needs Python 3.11 or later. browser-use 0.4.x and 0.5.0 pass Playwright an option that 1.58 removed, so with those releases install `playwright<1.58`; 0.5.2 and later work with current Playwright.
+- **MCP** Python SDK (`mcp` on PyPI): the range is `>=1.30.0,!=2.0.*,!=2.1.*,<3.0`, which leaves out the releases with known advisories; the adapter implements the MCP messages itself and does not import the SDK; its test suites run against stubs, so they do not test SDK compatibility. 1.x stays in range because CrewAI and browser-use need it.
 - **OpenAI Agents SDK** (`openai-agents` on PyPI, import name `agents`): the floor is **0.3.3**, the first release with tool input guardrails and `ToolContext.tool_arguments`; the adapter refuses older releases with an `ImportError`. The unit and integration suites pass on 0.3.3 and on 0.23.1 (the newest release when the adapter landed). The package is pre-1.0, so the ceiling follows the browser-use rule: `<1.0`, not the next minor. The adapter only touches `FunctionTool.on_invoke_tool` and the public guardrail API, and the weekly integration run catches a breaking 0.x minor.
 
 ### Bumping the upper bound
@@ -50,7 +52,9 @@ Upper bounds exist because a bare `>=0.1` floor allows silent rot when framework
 
 ### Which integration-tests legs block CI
 
-The LangChain, CrewAI, MCP and OpenAI Agents SDK legs are required: a red leg fails CI. The browser-use leg is advisory (`continue-on-error`) for two reasons. Its `playwright install` step downloads about 200 MB of Chromium from a CDN and is the known flake. And like every leg, it tests against live upstream releases, so a red browser-use leg usually means upstream drift, not a Vanzik regression. A red advisory leg still shows in the run, and the weekly cron run surfaces upstream breakage even when no PR is open.
+All of them, and so does the `python-extras-all` job. Both run pytest with `--fail-on-skip` (defined in `tests/conftest.py`), which fails a test or a test file that skips itself: the job installed the framework, so a skip means the install is broken. The tests in this repository follow the same rule for browser-use locally: they skip when it isn't installed and fail when it is installed but can't be imported.
+
+The one step allowed to fail is the Chromium download (about 200 MB from a CDN, a known flake); installing its system packages is a separate step that must pass. The run then prints a warning and leaves out the tests that open a page; the install, `pip check`, the imports and the remaining tests still have to pass. Every leg tests against live upstream releases, so a red leg can mean upstream drift rather than a Vanzik regression; the weekly cron run surfaces that even when no PR is open.
 
 Authors of adapter changes are still expected to drive the integration job to green locally before merging: from `plugins/python`, run `pytest -v -m integration tests/integration/test_real_<framework>.py` (the same invocation CI uses).
 
@@ -290,6 +294,8 @@ else:
 guarded_page = browser.wrap_page(page)
 await guarded_page.goto("https://example.com")  # may raise PermissionError
 ```
+
+`page` can be any Playwright page. With browser-use 0.4 and 0.5, the page from `BrowserSession.get_current_page()` is one. browser-use 0.11 returns its own page type, which has `goto` and `evaluate` but not `click`, `fill` or most of the other methods below; calling those through `GuardedPage` is checked and then raises an error. To use them with 0.11, connect Playwright to the same browser (`chromium.connect_over_cdp(session.cdp_url)`) and wrap its page.
 
 `GuardedPage` gates these 14 methods:
 

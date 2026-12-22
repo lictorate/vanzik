@@ -2,7 +2,7 @@
 Vanzik LLM API Proxy — LangChain (langchain-openai) example.
 
 Setup:
-  pip install "langchain>=0.3,<2.0" "langchain-openai>=0.2"
+  pip install "langchain>=1.3.9,<2.0" "langchain-openai>=1.1.14"
   export OPENAI_API_KEY=sk-...
   export OPENAI_BASE_URL=http://127.0.0.1:8081/v1   # optional; we also
                                                     # pass base_url= below
@@ -50,7 +50,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.stderr.write(
         "langchain-agent-config.py: required packages not installed.\n"
-        "Install with:  pip install 'langchain>=0.3,<2.0' 'langchain-openai>=0.2'\n"
+        "Install with:  pip install 'langchain>=1.3.9,<2.0' 'langchain-openai>=1.1.14'\n"
     )
     sys.exit(2)
 

@@ -731,9 +731,9 @@ type Engine struct {
 }
 
 // NewEngine creates a policy engine that reads policies through the given
-// provider. The engine immediately calls provider.Get(LocalTenantID) to
-// populate its cached policy and registers a Watch callback so subsequent
-// changes are picked up automatically.
+// provider. The engine registers a Watch callback so changes are picked up
+// automatically, and calls provider.Get(LocalTenantID) to populate its cached
+// policy.
 //
 // A nil provider is rejected. A provider that returns ErrTenantNotFound
 // for the local tenant on initial Get is also rejected — this catches
@@ -746,23 +746,28 @@ func NewEngine(provider PolicyProvider) (*Engine, error) {
 	if provider == nil {
 		return nil, fmt.Errorf("policy: NewEngine requires a non-nil PolicyProvider")
 	}
-	pol, err := provider.Get(LocalTenantID)
-	if err != nil {
-		return nil, fmt.Errorf("policy: provider has no policy for tenant %q: %w", LocalTenantID, err)
-	}
 	e := &Engine{
 		provider:     provider,
-		policy:       pol,
 		sessionCosts: make(map[sessionCostKey]sessionCostEntry),
 	}
-	// Stamp the load timestamp before Watch wires up so a probe that
-	// races with NewEngine never sees the zero value when a policy is in
-	// fact loaded. The watch callback re-stamps on every reload.
-	e.noteLoad()
+	// Watch before Get: a change between the two then reaches the callback or
+	// is what Get returns. The other way round it would be lost, and the
+	// engine would enforce the old policy until the next edit.
 	stop, err := provider.Watch(LocalTenantID, e.onPolicyChange)
 	if err != nil {
 		return nil, fmt.Errorf("policy: provider Watch failed for tenant %q: %w", LocalTenantID, err)
 	}
+	pol, err := provider.Get(LocalTenantID)
+	if err != nil {
+		stop()
+		return nil, fmt.Errorf("policy: provider has no policy for tenant %q: %w", LocalTenantID, err)
+	}
+	e.mu.Lock()
+	if e.policy == nil { // else the callback already stored a newer one
+		e.policy = pol
+	}
+	e.mu.Unlock()
+	e.noteLoad()
 	e.watchStop = stop
 	return e, nil
 }

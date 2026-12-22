@@ -1,57 +1,82 @@
 package policy
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 )
 
-// DefaultPollInterval is the fallback poll cadence used when fsnotify cannot
-// be initialised (e.g. inotify exhaustion, unsupported filesystem). fsnotify
-// is preferred because it reacts immediately to atomic-replace edits; polling
-// is bounded-latency but imposes real wall-clock delay between `kubectl
-// apply` and the server noticing the new policy.
+// DefaultPollInterval is how often the watcher re-reads the policy file.
+// fsnotify events make a reload immediate; the periodic read recovers changes
+// that produced no event, and is the only mechanism when fsnotify cannot be
+// initialised (e.g. inotify exhaustion, unsupported filesystem).
 const DefaultPollInterval = 2 * time.Second
 
 // FileWatcher watches a policy file for changes and triggers a callback.
-// It prefers event-driven fsnotify; if fsnotify fails to initialise the
-// watcher falls back to modtime polling at DefaultPollInterval.
+// It reloads on fsnotify events and also re-reads the file every
+// DefaultPollInterval, because not every change produces an event: on macOS a
+// replacement can land before the new file is watched, and replacing a symlink
+// reports nothing; a link into another directory and a change made by another
+// host on a network mount report nothing here either. If fsnotify fails to
+// initialise, the periodic read works alone.
+//
+// A change is a change of content. Modification times are not consulted: a
+// replacement can carry the loaded file's mtime (timestamps come from a
+// coarse clock, and tools preserve them) or an earlier one, and skipping it
+// would leave the old policy in force with no sign that it was skipped.
 //
 // Atomic-replace awareness: editors and `mv` replace a file by unlinking
 // and renaming, which invalidates an inotify watch on the path itself.
-// The watcher therefore watches the *parent directory* and filters events
-// by basename, so `atomic replace` reliably triggers a reload.
+// The watcher therefore watches the *parent directory* and keeps the events
+// for the entries the path passes through there (see policyEntries), so
+// `atomic replace` reliably triggers a reload.
 type FileWatcher struct {
 	path     string
 	callback func(*Policy)
 
-	mu      sync.Mutex
-	modTime time.Time
+	// applied is the exact content of the policy in force: the bytes that
+	// last parsed successfully. Only the watch goroutine touches it, and the
+	// two fields below, once started.
+	applied []byte
+
+	// rejected is the content that last failed to parse, and readErr the last
+	// read failure. Both are kept so that the periodic read reports a problem
+	// once, not on every interval.
+	rejected []byte
+	readErr  string
 
 	done chan struct{}
 	once sync.Once
 }
 
-// WatchFile starts watching a policy file for changes. An initial Stat
-// failure returns an error up-front so callers can surface misconfiguration
-// (missing file) at boot; transient errors inside the watch goroutine are
-// logged and do not tear the watcher down.
+// WatchFile starts watching a policy file for changes, relative to its
+// content at the time of the call. An initial read failure returns an error
+// up-front so callers can surface misconfiguration (missing file) at boot;
+// transient errors inside the watch goroutine are logged and do not tear the
+// watcher down.
 func WatchFile(path string, callback func(*Policy)) (*FileWatcher, error) {
-	info, err := os.Stat(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
+	return watchFileFrom(path, data, callback), nil
+}
 
+// watchFileFrom watches path for content that differs from applied, the bytes
+// the caller already has in force.
+func watchFileFrom(path string, applied []byte, callback func(*Policy)) *FileWatcher {
 	w := &FileWatcher{
 		path:     path,
 		callback: callback,
-		modTime:  info.ModTime(),
+		applied:  applied,
 		done:     make(chan struct{}),
 	}
 
@@ -62,7 +87,7 @@ func WatchFile(path string, callback func(*Policy)) (*FileWatcher, error) {
 	if err == nil {
 		if addErr := notify.Add(filepath.Dir(path)); addErr == nil {
 			go w.watchFS(notify)
-			return w, nil
+			return w
 		} else {
 			// Adding the directory failed — close the watcher and fall through
 			// to polling. Don't leak the fd.
@@ -76,53 +101,149 @@ func WatchFile(path string, callback func(*Policy)) (*FileWatcher, error) {
 	}
 
 	go w.poll()
-	return w, nil
+	return w
 }
 
-// watchFS is the event-driven path. It coalesces adjacent events by
-// delegating the decision to `reload`, which is itself a ModTime-guarded
-// no-op if nothing actually changed.
+// watchFS is the event-driven path, with the periodic read alongside.
 func (w *FileWatcher) watchFS(notify *fsnotify.Watcher) {
 	defer notify.Close()
+	ticker := time.NewTicker(DefaultPollInterval)
+	defer ticker.Stop()
+	w.handleEvents(notify.Events, notify.Errors, ticker.C)
+}
 
-	base := filepath.Base(w.path)
+// handleEvents reloads on events that can change what the policy path reads,
+// and on every tick, until the watcher or an fsnotify channel is closed. One
+// loop does both, so reloads never overlap. Several events per edit are
+// normal; reload ignores the ones that left the content as it was.
+func (w *FileWatcher) handleEvents(events <-chan fsnotify.Event, errs <-chan error, tick <-chan time.Time) {
+	// Resolve the entries before reading: a link replaced in between is one
+	// of them, so its event is still handled. The read itself picks up an
+	// edit made between the caller's read and the start of the watch, which
+	// produced no event.
+	entries := policyEntries(w.path)
+	w.reload()
 
 	for {
 		select {
 		case <-w.done:
 			return
 
-		case ev, ok := <-notify.Events:
+		case <-tick:
+			// The missed change may have been to a link, so the entries can
+			// be out of date too.
+			entries = policyEntries(w.path)
+			w.reload()
+
+		case ev, ok := <-events:
 			if !ok {
 				return
 			}
-			// fsnotify delivers every file in the watched directory; filter by
-			// basename so unrelated writes do not wake the reload path.
-			if filepath.Base(ev.Name) != base {
+			// fsnotify delivers every file in the watched directory; most of
+			// them have nothing to do with the policy.
+			if !entries[strings.ToLower(filepath.Base(ev.Name))] {
 				continue
 			}
-			// Write, Create, Rename all mean "policy file may have changed".
-			// Chmod/Remove on the old inode after atomic replace is fine —
-			// the Create for the new file will follow.
-			if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename) == 0 {
+			// Chmod is included because it can make a file readable that the
+			// earlier Create could not open. Remove is not: after an atomic
+			// replace, the Create for the new file follows.
+			if ev.Op&(fsnotify.Write|fsnotify.Create|fsnotify.Rename|fsnotify.Chmod) == 0 {
 				continue
 			}
+			entries = policyEntries(w.path)
 			w.reload()
 
-		case err, ok := <-notify.Errors:
+		case err, ok := <-errs:
 			if !ok {
 				return
 			}
 			// fsnotify's Errors channel is advisory; do not tear the watcher
 			// down on transient errors. If errors persist, operators will
-			// see them in logs and can investigate.
+			// see them in logs and can investigate. An overflow means events
+			// were dropped, possibly the policy's, so look at the file.
 			log.Printf("policy watcher: fsnotify error: %v", err)
+			entries = policyEntries(w.path)
+			w.reload()
 		}
 	}
 }
 
-// poll is the fallback path used when fsnotify is unavailable.
-// Operates by mtime comparison at DefaultPollInterval.
+// maxLinks bounds symlink resolution, like the kernel's own limit, so a link
+// cycle ends.
+const maxLinks = 255
+
+// policyEntries returns the names in path's directory that path passes
+// through: its own, and those of the symlinks and directories that following
+// it leads through there. A mounted Kubernetes ConfigMap is the common case:
+// policy.yaml -> ..data/policy.yaml, ..data -> ..<timestamp>, and an update
+// replaces only ..data. Resolution stops at an entry that does not exist,
+// which is included, so creating it is noticed.
+//
+// Names are lower-cased: on Windows and macOS the path may be spelled in
+// another case than the file. Elsewhere a file whose name differs only in case
+// costs one extra read.
+func policyEntries(path string) map[string]bool {
+	entries := map[string]bool{strings.ToLower(filepath.Base(path)): true}
+
+	dir, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return entries
+	}
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return entries
+	}
+
+	// cur is always free of symlinks, so ".." can be resolved by name.
+	cur, rest := dir, []string{filepath.Base(path)}
+	for links := 0; len(rest) > 0; {
+		name := rest[0]
+		rest = rest[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		if sameDir(cur, dir) {
+			entries[strings.ToLower(name)] = true
+		}
+		next := filepath.Join(cur, name)
+		target, err := os.Readlink(next)
+		if err != nil {
+			if _, err := os.Lstat(next); err != nil {
+				return entries
+			}
+			cur = next // a file or directory, not a link
+			continue
+		}
+		if links++; links > maxLinks {
+			return entries
+		}
+		if filepath.IsAbs(target) {
+			cur = filepath.VolumeName(target) + string(filepath.Separator)
+			target = target[len(filepath.VolumeName(target)):]
+		}
+		rest = append(strings.Split(filepath.ToSlash(target), "/"), rest...)
+	}
+	return entries
+}
+
+// sameDir reports whether two paths name the same directory. The spelling can
+// differ: on Windows a link target may use 8.3 short names (RUNNER~1).
+func sameDir(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return true
+	}
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	return err == nil && os.SameFile(ai, bi)
+}
+
+// poll is the path used when fsnotify is unavailable: the periodic read alone.
 func (w *FileWatcher) poll() {
 	ticker := time.NewTicker(DefaultPollInterval)
 	defer ticker.Stop()
@@ -137,73 +258,68 @@ func (w *FileWatcher) poll() {
 	}
 }
 
-// reload Stats the file, returns early if ModTime hasn't advanced, and
-// otherwise re-parses and invokes the callback. Parse errors are logged
-// but do not tear the watcher down — operators who save a malformed file
-// can fix it and the next event/tick picks up the good version.
-//
-// modTime tracks the last *successfully processed* version. It is NOT
-// updated on parse failure, so a bad save can be repaired by any later
-// write, even one timestamped earlier than the failed save: the next event
-// sees an mtime still > the last good one and re-attempts parse.
+// reload reads the file, returns early if its content is what is already in
+// force, and otherwise parses those same bytes and invokes the callback.
+// Parse errors are logged but do not tear the watcher down, and leave applied
+// alone: the last good policy stays in force until valid content appears. The
+// same failure is logged once until the file reads or parses differently.
 func (w *FileWatcher) reload() {
-	info, err := os.Stat(w.path)
+	data, err := readWithRetry(w.path)
 	if err != nil {
-		// The file may briefly not exist during atomic replace; ignore.
+		// A file that is gone may be mid-replace; a later reload finds it.
+		if !errors.Is(err, fs.ErrNotExist) && err.Error() != w.readErr {
+			w.readErr = err.Error()
+			log.Printf("Policy reload failed: %v", err)
+		}
 		return
 	}
-	w.mu.Lock()
-	lastGood := w.modTime
-	w.mu.Unlock()
-	if !info.ModTime().After(lastGood) {
+	w.readErr = ""
+	if bytes.Equal(data, w.applied) {
+		w.rejected = nil
 		return
 	}
-
-	pol, err := loadWithRetry(w.path)
+	if w.rejected != nil && bytes.Equal(data, w.rejected) {
+		return
+	}
+	pol, err := parsePolicyBytes(data)
 	if err != nil {
+		w.rejected = data
 		log.Printf("Policy reload failed: %v", err)
 		return
 	}
-	w.mu.Lock()
-	w.modTime = info.ModTime()
-	w.mu.Unlock()
+	// An event already queued when Close ran must not reach the callback.
+	select {
+	case <-w.done:
+		return
+	default:
+	}
+	w.applied, w.rejected = data, nil
 	// safeCallback keeps a panicking callback from killing the watcher
 	// goroutine. FilePolicyProvider.onPolicyChange also wraps each
 	// consumer; this guards direct WatchFile callers.
 	safeCallback(w.callback, pol)
 }
 
-// loadWithRetry re-reads and parses the policy, retrying ONLY transient
-// filesystem read errors. The motivating case is an atomic-replace edit
-// (write-temp + rename, the pattern every editor and `kubectl apply` uses):
-// on Windows the rename's MoveFileEx can leave the destination briefly locked,
-// so a reload's open-for-read racing it returns ERROR_SHARING_VIOLATION; on any
-// platform the file can momentarily vanish mid-replace (ENOENT). Both surface
-// as *fs.PathError. Without a retry the failing read is swallowed and — on the
-// event-driven fsnotify path, which has no periodic tick — the change is lost
-// until the next unrelated event, which may never come.
+// readWithRetry reads the policy file, retrying read errors briefly. The
+// motivating case is an atomic-replace edit (write-temp + rename, the pattern
+// every editor and `kubectl apply` uses): on Windows the rename's MoveFileEx
+// can leave the destination briefly locked, so a reload's open-for-read racing
+// it returns ERROR_SHARING_VIOLATION; on any platform the file can momentarily
+// vanish mid-replace (ENOENT). Without a retry the failing read is swallowed
+// and the change waits for the next event or periodic read.
 //
-// Parse and validation errors are deterministic (a malformed file does not fix
-// itself in 15ms), so they are returned immediately; only the open/read step is
-// retried. The retry budget is tiny, spent solely on the rare failure path, and
-// runs on the watcher's background goroutine — it never touches the proxy's
-// request path, so it cannot affect the <3ms latency budget.
-func loadWithRetry(path string) (*Policy, error) {
+// The retry budget is tiny, spent solely on the rare failure path, and runs on
+// the watcher's background goroutine — it never touches the proxy's request
+// path, so it cannot affect the <3ms latency budget.
+func readWithRetry(path string) ([]byte, error) {
 	const maxAttempts = 5
 	const backoff = 15 * time.Millisecond
 
 	var err error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		var pol *Policy
-		if pol, err = LoadFromFile(path); err == nil {
-			return pol, nil
-		}
-		// Retry only filesystem-level read failures (open/read), identified by
-		// a *fs.PathError anywhere in the chain. A parse/validation error is
-		// not a PathError, so it short-circuits out of the loop unchanged.
-		var pathErr *fs.PathError
-		if !errors.As(err, &pathErr) {
-			return nil, err
+		var data []byte
+		if data, err = os.ReadFile(path); err == nil {
+			return data, nil
 		}
 		if attempt < maxAttempts-1 {
 			time.Sleep(backoff)

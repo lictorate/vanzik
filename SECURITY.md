@@ -8,12 +8,12 @@ receive security fixes and how to report a vulnerability privately.
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 2.0.x   | Yes                |
-| < 2.0   | No                 |
+| 2.1.x   | Yes                |
+| < 2.1   | No                 |
 
-Security fixes ship on the latest minor release line (currently 2.0.x).
+Security fixes ship on the latest minor release line (currently 2.1.x).
 Older lines, including AgentGuard 1.4.x (this project's name before 2.0),
-do not receive backports — upgrade to the latest 2.0.x release; see
+do not receive backports — upgrade to the latest 2.1.x release; see
 [`docs/MIGRATION.md`](docs/MIGRATION.md#v1x-to-v20). Releases within 2.x
 follow the compatibility policy in
 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md); each release's CHANGELOG

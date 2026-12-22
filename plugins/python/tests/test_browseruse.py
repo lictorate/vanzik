@@ -5,7 +5,7 @@ Engine-side data-scope coverage lives in pkg/policy/engine_data_test.go.
 These tests use the existing mock_server fixture from conftest.py — they
 mock the Vanzik proxy, NEVER the browser-use library itself. The
 final test optionally runs against the real browser_use package when
-installed (pytest.importorskip).
+installed.
 """
 
 import asyncio
@@ -15,7 +15,7 @@ import pytest
 from unittest.mock import MagicMock, AsyncMock
 
 from vanzik import Guard
-from tests.conftest import MockVanzikHandler
+from tests.conftest import MockVanzikHandler, import_or_skip
 
 
 # ---------------------------------------------------------------------------
@@ -465,34 +465,21 @@ class TestCheckFormInputRedaction:
 
 class TestRealBrowserUse:
     def test_real_browser_use_navigation_gated(self, mock_server):
-        """Sanity check that the wrapper interoperates with the real
-        browser_use package when present.
+        """A denied ``goto`` never reaches the page type the extra installs.
 
-        Skipped without browser_use. Only Vanzik is mocked, never
-        browser_use itself."""
-        browser_use = pytest.importorskip(
-            "browser_use",
-            reason="browser_use not installed; integration test skipped",
-        )
+        Skipped without browser_use, whose extra also installs Playwright.
+        tests/integration/test_real_browseruse.py does this with a running
+        browser and with browser-use's own page."""
+        import_or_skip("browser_use")
+        from playwright.async_api import Page
 
         from vanzik.adapters.browseruse import GuardedBrowser
-
-        # browser_use's public surface varies across releases; any
-        # Page-like type will do. Without one (short of a real Chromium,
-        # which CI lacks) skip rather than fake it.
-        Page = getattr(browser_use, "Page", None)
-        if Page is None:
-            pytest.skip(
-                "browser_use installed but Page surface not directly importable; "
-                "real-browser integration requires a running Chromium and is "
-                "out of scope for unit tests."
-            )
 
         MockVanzikHandler.check_response = {"decision": "DENY", "reason": "blocked"}
         browser = GuardedBrowser(guard_url=mock_server)
 
-        # A real Page needs an active browser context; mock one with
-        # browser_use's type as the spec.
+        # A real Page needs a running browser; mock one with its type as
+        # the spec.
         inner = MagicMock(spec=Page)
         inner.goto = AsyncMock(return_value="never")
         page = browser.wrap_page(inner)

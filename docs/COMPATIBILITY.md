@@ -32,6 +32,32 @@ are as in 1.4.0 (2.0 adds one, `vanzik migrate --from-agentguard`), so a 1.x pol
 unchanged. Below, "the stabilized line" means the 2.x line, with these
 names.
 
+## Security fixes in 2.1.1
+
+2.1.1 is a dependency and toolchain security release. No frozen surface
+changed: no field, route, flag, subcommand, schema version, audit format or
+database schema was added, removed or renamed.
+
+- Building or importing the Go module needs Go 1.26.12 or later.
+- The runtime image upgrades every installed Alpine 3.22 package when that
+  build step runs, not a fixed list. Docker caches the step: rebuild your own
+  image with `--no-cache-filter runtime` to pick up later fixes. The image is
+  still not byte-reproducible.
+- The SQLite store uses modernc.org/sqlite 1.64.0 (SQLite 3.54.1). Existing
+  databases open unchanged.
+- The policy file reloads when its content changes, whatever its modification
+  time says. `touch` without an edit no longer triggers a reload or a
+  `Policy reloaded` line. Besides reacting to filesystem events, the server,
+  the MCP gateway and the LLM proxy now re-read the file every 2 seconds.
+- The Python SDK's `browser-use` extra now accepts browser-use 0.4, 0.5 and
+  0.11.3 or later 0.11 releases, with `mcp>=1.30.0,<2.0`. A fresh install
+  selected 0.11.13 as of 2026-12-21. If you have 0.12 or 0.13, this is a
+  downgrade. 0.4.x and 0.5.0 also need
+  `playwright<1.58`. See [`ADAPTERS.md`](ADAPTERS.md#pinning-rationale).
+- The Python SDK's `mcp` extra is now `mcp>=1.30.0,!=2.0.*,!=2.1.*,<3.0`. An
+  environment pinned to an MCP SDK release outside that range no longer
+  satisfies the extra.
+
 ## Security fixes in 2.1.0
 
 2.1.0 is a security release. No frozen surface changed: no field, route,

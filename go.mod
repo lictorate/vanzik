@@ -4,10 +4,15 @@ module lictorate.com/vanzik/v2
 // set to the patched stdlib release on purpose: an older Go refuses to build
 // (even with GOTOOLCHAIN=local) instead of silently producing a binary linked
 // against a vulnerable stdlib. Because it is the module's minimum, it also
-// raises the minimum Go version for anyone importing this module. Every Vanzik
-// vulnerability to date has come from the stdlib, not a module dependency, so
-// this line is the project's single most load-bearing security control — and
-// `go test ./...` will NOT tell you when it goes stale. Only govulncheck does.
+// raises the minimum Go version for anyone importing this module. Most Vanzik
+// vulnerabilities have come from the stdlib, so this line is the project's
+// most load-bearing security control — and `go test ./...` will NOT tell you
+// when it goes stale. Only govulncheck does.
+//
+// Module dependencies are not fully covered by govulncheck: pgx publishes some
+// advisories only on its own GitHub repository, where neither vuln.go.dev nor
+// OSV sees them. Check `gh api repos/jackc/pgx/security-advisories` and the
+// pgx and modernc.org/sqlite changelogs by hand when bumping them.
 //
 // go1.26.7 carries the stdlib fixes for, in addition to the earlier
 // GO-2026-4866 (crypto/x509 auth bypass) / GO-2026-4870 / GO-2026-5856
@@ -35,33 +40,39 @@ module lictorate.com/vanzik/v2
 // go1.26.11 adds the fix for GO-2026-6859 (net/http), reported by govulncheck
 // against go1.26.10.
 //
+// go1.26.12 adds the fixes for GO-2026-7037 (net/http, mime/multipart media
+// type parsing allocations), GO-2026-7039 (mime/multipart Content-Disposition
+// retention), GO-2026-7049 (net/http HTTPS-proxy HTTP/2 connection pooling),
+// GO-2026-7051 (net/http IDNA CPU use) and GO-2026-7052 (httputil ReverseProxy
+// trailer CPU use), all reported reachable by govulncheck against go1.26.11.
+//
 // With the go directive at the patched release, a separate `toolchain` line
 // is redundant (`go mod tidy` drops it); raise this line for future fixes.
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/jackc/pgx/v5 v5.11.0
+	github.com/jackc/pgx/v5 v5.13.0
 	golang.org/x/sys v0.49.0
 	golang.org/x/term v0.47.0
 	golang.org/x/text v0.43.0
 	gopkg.in/yaml.v3 v3.0.1
-	modernc.org/sqlite v1.60.1
+	modernc.org/sqlite v1.64.0
 )
 
 require (
-	github.com/dustin/go-humanize v1.0.1 // indirect
+	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
-	github.com/jackc/puddle/v2 v2.2.2 // indirect
+	github.com/jackc/puddle/v2 v2.2.4 // indirect
 	github.com/kr/text v0.2.0 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
-	github.com/ncruces/go-strftime v1.0.0 // indirect
+	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/rogpeppe/go-internal v1.15.0 // indirect
 	golang.org/x/sync v0.24.0 // indirect
-	modernc.org/libc v1.77.1 // indirect
+	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )

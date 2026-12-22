@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=84.1.0", "wheel>=0.38.1"]
+# wheel 0.40.0-0.46.1 is affected by GHSA-8rrh-rw8j-w5fx.
+requires = ["setuptools>=84.1.0", "wheel>=0.46.2"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -54,15 +55,15 @@ Issues = "https://github.com/lictorate/vanzik/issues"
 #   langchain        1.4.x     (was 0.3 when A11 landed; floor 1.3.9 since 2026-10-26)
 #   langchain-core   1.7.x     (floor 1.3.3 since 2026-10-26; 0.3.x has CVE-2025-68664)
 #   crewai           1.14.x    (was 0.80 when A12 landed; bumped 1.0 → 1.14)
-#   browser-use      0.12.x    (was 0.4 when A13 landed; pre-1.0)
-#   mcp              2.3.x     (floor 1.28.1 since 2026-10-26)
+#   browser-use      1.0.x     (held below 0.12; see the browser-use extra)
+#   mcp              2.4.x     (floor 1.30.0, 2.0/2.1 excluded; see the mcp extra)
 #   openai-agents    0.23.x    (added in v1.4; pre-1.0, verified 2026-10-14)
 #
-# Security floors (2026-10-26): the langchain, langchain-core and mcp floors
-# exclude releases with known advisories. Adapter suites are green on a fresh
-# resolve (langchain 1.4.7, langchain-core 1.7.0, mcp 2.3.0) and on the
-# floors (langchain 1.3.9, mcp 1.28.1). langchain 1.3.9 itself needs
-# langchain-core>=1.4.6, so 1.4.6 is the lowest core tested with the extra.
+# Security floors: the langchain, langchain-core and mcp ranges exclude
+# releases with known advisories. The LangChain adapter suites are green on a
+# fresh resolve (langchain 1.7.1, langchain-core 1.9.6) and on the floor
+# (langchain 1.3.9, which itself needs langchain-core>=1.4.6, so 1.4.6 is the
+# lowest core tested with the extra).
 #
 # The floors below cover the hardened surface AND the current major so a
 # fresh `pip install` resolves successfully. When a framework cuts the next
@@ -75,13 +76,22 @@ langchain = [
 # crewai 1.0 is the floor: on 0.19x a crew kickoff dispatched tools outside the
 # adapter's gate (found by the 1.1.1 full-scope test); the adapter refuses <1.0.
 crewai = ["crewai>=1.0,<2.0"]
+# browser-use pins exact versions of dependencies with known advisories in
+# 0.6.0 through 0.11.2 (aiohttp) and 0.12.0 through 0.13.14 (mcp, anyio, pillow
+# and pypdf), and 1.0 is a rewrite the adapter does not support. 0.4 and 0.5
+# stay in range; 0.4.x and 0.5.0 need playwright<1.58 to start a browser.
+# mcp<2: browser-use's own MCP client and server fail on SDK 2.x
+# (test_real_browseruse.py covers the client).
 browser-use = [
-    "browser-use>=0.4,<1.0",
+    "browser-use>=0.4,!=0.6.*,!=0.7.*,!=0.8.*,!=0.9.*,!=0.10.*,!=0.11.0,!=0.11.1,!=0.11.2,<0.12",
+    "mcp>=1.30.0,<2.0",
     "playwright>=1.40",
 ]
-# MCP SDK floor is 1.28.1: earlier releases carry known advisories.
-# mcp 2.x verified in v1.2.0 (adapter + gateway suites green on 2.2.0).
-mcp = ["mcp>=1.28.1,<3.0"]
+# MCP SDK: 1.x releases before 1.30.0 and 2.x releases before 2.2.0 carry
+# known advisories (GHSA-5h93-6whr-6q8j, -84m7-p3x7-pcfv, -qx49-fqc8-xw99,
+# -rwrf-2pqf-9j8j, -w4fh-qvv9-3v23), so the floor is 1.30.0 and 2.0/2.1 are
+# excluded. 1.x stays in range because crewai and browser-use need it.
+mcp = ["mcp>=1.30.0,!=2.0.*,!=2.1.*,<3.0"]
 # OpenAI Agents SDK (import name `agents`). 0.3.3 is the floor: it is the
 # first release with tool input guardrails and ToolContext.tool_arguments,
 # which vanzik_tool_guardrail uses; the adapter refuses anything older.

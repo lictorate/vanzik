@@ -17,7 +17,7 @@ one proxy, two providers.
 ## Prerequisites
 
 - Python 3.10+
-- `pip install "anthropic>=0.40"`
+- `pip install "anthropic>=0.87.0"`
 - A valid `ANTHROPIC_API_KEY` (forwarded verbatim by the proxy as
   `x-api-key` to api.anthropic.com)
 - Two `vanzik` binaries on `PATH`:
