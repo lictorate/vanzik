@@ -3,6 +3,10 @@
 </p>
 
 <p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
   <strong>The firewall for AI agents.</strong><br/>
   Every tool call your agent's client runs through Vanzik — gated by policy, logged, and routed for human approval. The wire-level layers sit in the agent's path, which it can't leave without changing its own configuration, and by default refuse calls when the server can't answer; coding-agent hooks let a call through with a warning in that case unless you choose to block it, which `vanzik setup` preselects for a new connection; the SDK layer is opt-in. <a href="docs/THREAT_MODEL.md#known-limits">Known limits</a> · <a href="docs/THREAT_MODEL.md#fail-open-versus-fail-closed">Fail-open and fail-closed</a>.<br/>
   Built by <a href="https://lictorate.com">Lictorate</a> · <a href="https://vanzik.lictorate.com">vanzik.lictorate.com</a>
@@ -193,22 +197,23 @@ CLI flags and subcommands: [`docs/CLI.md`](docs/CLI.md).
 
 ## Architecture
 
-Vanzik is the **wire-level checkpoint** between your agent and everything it touches. The checkpoint runs at three layers; all three share one policy, one audit log, one approval queue.
+Agents reach Vanzik through four paths. All four share one policy, one audit log and one approval queue on the Vanzik server.
 
-```
-   Claude Desktop / Cursor /         ┌──────────────────────┐
-   Cline / Continue / Zed   ───────▶ │ vanzik-mcp-gateway   │ ─┐
-                                     └──────────────────────┘  │
-                                                               │     ┌──────────────────┐
-   OpenAI / Anthropic                ┌──────────────────────┐  │     │ Vanzik server    │
-   SDK code                 ───────▶ │ vanzik-llm-proxy     │ ─┼────▶│ (vanzik server)  │
-   (OPENAI_BASE_URL,…)               └──────────────────────┘  │     ├──────────────────┤
-                                                               │     │ policy · audit · │
-   Custom code (LangChain,           ┌──────────────────────┐  │     │ approvals ·      │
-   CrewAI, browser-use,     ───────▶ │ Python / TypeScript  │ ─┘     │ dashboard        │
-   custom)                           │ SDK + adapters       │        └──────────────────┘
-                                     └──────────────────────┘
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg">
+    <img src="docs/assets/architecture-light.svg" alt="Vanzik architecture. MCP hosts reach MCP servers through vanzik-mcp-gateway, and OpenAI or Anthropic clients reach the LLM provider through vanzik-llm-proxy; both sit in the traffic path. Coding agents call vanzik hook, and custom code calls the SDK, before running a tool themselves. All four ask one Vanzik server for the decision; approvers resolve held calls there." width="860" />
+  </picture>
+</p>
+
+| Path | Used by | What is checked | Enforcement |
+|---|---|---|---|
+| [`vanzik-mcp-gateway`](docs/MCP_GATEWAY.md) | Claude Desktop, Cursor, Cline, Continue, Zed | each MCP `tools/call` | in the traffic path |
+| [`vanzik-llm-proxy`](docs/LLM_API_PROXY.md) | OpenAI and Anthropic SDK code | tool calls in model responses | in the traffic path |
+| [`vanzik hook`](docs/CODING_AGENTS.md) | Claude Code, Cursor, Gemini CLI, Codex CLI | supported tools, before each call | run by the coding agent |
+| [Python and TypeScript SDKs](docs/ADAPTERS.md) | LangChain, CrewAI, browser-use, custom code | each `guard.check(...)` | opt-in |
+
+The Vanzik server only answers checks: it never carries your traffic and never runs a tool.
 
 Rule precedence: `deny → require_approval → allow → default deny`. Policy scopes: `shell`, `filesystem`, `network`, `browser`, `cost`, `data`, `mcp_tool` (plus the `unmapped` sentinel emitted by the LLM API Proxy when a tool call has no `tool_scope_map` entry). See [`docs/POLICY_REFERENCE.md`](docs/POLICY_REFERENCE.md). Architecture deep-dive: [`docs/PROXY_ARCHITECTURE.md`](docs/PROXY_ARCHITECTURE.md).
 
@@ -216,7 +221,7 @@ Rule precedence: `deny → require_approval → allow → default deny`. Policy 
 
 Vanzik is a policy enforcement and audit layer. It is **not** an OS sandbox. Read this before you trust it as your last line of defense.
 
-- **Two of the three layers are wire-level.** The MCP Gateway and LLM API Proxy sit between the agent and its tools / model. The agent can't skip them short of pointing its client at a different MCP server or base URL. Operators who control the agent's environment (env vars, network egress, MCP client config) get an enforcement boundary, not just an advisory one.
+- **Two of the four paths are wire-level.** The MCP Gateway and LLM API Proxy sit between the agent and its tools / model. The agent can't skip them short of pointing its client at a different MCP server or base URL. Operators who control the agent's environment (env vars, network egress, MCP client config) get an enforcement boundary, not just an advisory one.
 - **The wire-level layers gate the tool calls the client runs.** Tools the model provider runs itself (Anthropic server tools such as web search, and the MCP connector's calls) pass through ungated and unaudited, and non-streaming `/v1/completions` is not gated. Each call is checked on one argument per role (one path, one command, one URL), so a copy's source is not checked. See [Known limits](docs/THREAT_MODEL.md#known-limits).
 - **The SDK layer is opt-in.** The agent must call `guard.check(...)` (directly, via `@guarded`, or via a framework adapter) — that makes it advisory. Use it when the wire-level layers are impractical (offline scripts, custom transports); pair it with the gateway / LLM proxy whenever both apply.
 - **Vanzik does not sandbox the host or intercept syscalls.** A determined agent that controls its own runtime can bypass Vanzik by ignoring `OPENAI_BASE_URL`, talking to a different MCP server, or shelling out directly. Combine Vanzik with OS-level isolation (containers, seccomp, AppArmor, network egress rules) when the threat model includes a hostile agent.

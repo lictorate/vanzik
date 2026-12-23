@@ -1,5 +1,7 @@
 # Compatibility & Stability — the v1.0 freeze
 
+**English** | [简体中文](zh-CN/COMPATIBILITY.md)
+
 **Status:** Stabilized as of **v0.9.0**; **frozen as of v1.0.0** — the
 additive-only rule is now the hard guarantee. **v2.0.0** renamed the project
 from AgentGuard to Vanzik (below); the guarantee carries over to the 2.x line.

@@ -1,5 +1,7 @@
 # Continue.dev — Vanzik MCP Gateway
 
+**English** | [简体中文](../docs/zh-CN/examples/continue-config.md)
+
 Drop-in MCP config that routes Continue's agent-mode tool calls through
 the Vanzik gateway.
 
@@ -66,11 +68,22 @@ your existing `mcpServers` block if you have one).
 
 ## What this config does
 
-```
-Continue (agent mode) ──stdio──► vanzik-mcp-gateway ──► fs / fetch / github
-                                       │
-                                       └─HTTP──► http://127.0.0.1:8080/v1/check
-                                                 (policy + audit + dashboard)
+```mermaid
+flowchart TB
+    accTitle: Continue through the MCP gateway
+    accDescr: Continue talks to the gateway over stdio. The gateway checks each tool call with the Vanzik server and forwards the allowed ones.
+    host["Continue"]
+    gateway["vanzik-mcp-gateway"]
+    server["Vanzik server<br/>127.0.0.1:8080"]
+    tools["MCP servers<br/>fs, fetch, github"]
+    host <-->|"stdio"| gateway
+    gateway <-->|"check, decision"| server
+    gateway <-->|"allowed calls"| tools
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class host,tools neutral
+    class gateway,server vanzik
 ```
 
 ## Setup

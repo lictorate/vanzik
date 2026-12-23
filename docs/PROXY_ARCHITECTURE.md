@@ -1,5 +1,7 @@
 # Proxy Architecture
 
+**English** | [简体中文](zh-CN/PROXY_ARCHITECTURE.md)
+
 This doc covers the cross-cutting decisions that apply to **both**
 Vanzik proxies. The two follow-up docs cover the proxy-specific wire
 format and data plane:
@@ -124,36 +126,43 @@ sees the response.
 
 ### 2.5 Diagram — single host
 
+```mermaid
+flowchart TB
+    accTitle: Vanzik on a single host
+    accDescr: The gateway, the proxy, the hooks and the SDKs all ask one Vanzik server for decisions. Only the gateway and the proxy carry traffic to an upstream.
+    host["MCP host"]
+    app["LLM client"]
+    coding["Coding agent"]
+    code["Agent code"]
+    gateway["MCP gateway"]
+    proxy["LLM proxy<br/>:8081"]
+    hook["vanzik hook"]
+    sdk["SDK, adapters"]
+    tools["MCP servers"]
+    provider["LLM provider"]
+    server["Vanzik server<br/>127.0.0.1:8080"]
+    operator["Operator<br/>dashboard, CLI, API"]
+    host --> gateway
+    app --> proxy
+    coding --> hook
+    code --> sdk
+    gateway --> tools
+    proxy --> provider
+    gateway ==>|"check"| server
+    proxy ==>|"check"| server
+    hook ==>|"check"| server
+    sdk ==>|"check"| server
+    server <-->|"approvals, audit"| operator
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class host,app,coding,code,tools,provider,operator neutral
+    class gateway,proxy,hook,sdk,server vanzik
 ```
-                        ┌─────────────────────────────────┐
-                        │      vanzik server           │
-                        │  (central host: 127.0.0.1:8080) │
-   /v1/check ─────►     │  • Engine.Check                 │
-   /v1/approve ─────►   │  • ApprovalQueue + SSE bus      │
-   /v1/audit ─────►     │  • BufferedAsyncLogger          │
-                        │  • Notifier (webhook/Slack)     │
-                        │  • Dashboard (/dashboard, /api) │
-                        └─────────────────▲───────────────┘
-                                          │
-              ┌───────────────────────────┼───────────────────────────┐
-              │                           │                           │
-        /v1/check                   /v1/check                   /v1/check
-              │                           │                           │
-   ┌──────────┴──────────┐    ┌───────────┴────────────┐    ┌─────────┴─────────┐
-   │ vanzik-         │    │ vanzik-llm-proxy   │    │ Python/TS SDKs    │
-   │ mcp-gateway         │    │ (127.0.0.1:8081)       │    │ (Guard.check)     │
-   │ (stdio child of     │    │ • /v1/chat/completions │    │                   │
-   │  Claude Desktop)    │    │ • /v1/messages         │    │                   │
-   │ • bridges JSON-RPC  │    │ • streaming pause/     │    │                   │
-   │ • spawns N upstream │    │   resume/rewrite       │    │                   │
-   │   MCP servers       │    │                        │    │                   │
-   └─────────────────────┘    └────────────────────────┘    └───────────────────┘
-       ▲       │                       ▲      │                     ▲
-       │       ▼                       │      ▼                     │
-   stdio in   stdio out             OpenAI/Anthropic         direct agent code
-   (client)   (downstream            (real upstream)           (LangChain, etc.)
-              MCP servers)
-```
+
+Checks go to `/v1/check` or its tenant form `/v1/t/<tenant>/check`. The
+operator's endpoints (`/v1/approve`, `/v1/deny`, `/v1/audit`) need the API
+key or a dashboard session when a key is set.
 
 ---
 

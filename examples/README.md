@@ -1,5 +1,7 @@
 # Integration Examples
 
+**English** | [简体中文](../docs/zh-CN/examples/README.md)
+
 Copy-paste working configs for Vanzik's integration paths. Every
 example was last verified against the upstream client docs on **2026-05-05**;
 each `<client>-config.md` file cites the source URL and the verification

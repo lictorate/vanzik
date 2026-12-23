@@ -1,5 +1,7 @@
 # Troubleshooting
 
+**English** | [简体中文](zh-CN/TROUBLESHOOTING.md)
+
 Symptom-first reference. If something is wrong, skim the headers below for the one that matches what you are seeing.
 
 ---

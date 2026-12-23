@@ -1,5 +1,7 @@
 # Framework Adapters
 
+**English** | [简体中文](zh-CN/ADAPTERS.md)
+
 Vanzik ships Python adapters that wrap popular agent frameworks so every tool call, navigation, or MCP request passes through `/v1/check` before executing. All adapters live under `plugins/python/vanzik/adapters/` and are gated behind pip extras (`pip install vanzik[langchain]` etc.).
 
 | Integration | Tier | Module / Binary | Extra | Doc |

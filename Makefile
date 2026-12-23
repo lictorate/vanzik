@@ -1,9 +1,11 @@
-.PHONY: build build-mcp-gateway build-llm-proxy test test-all lint run clean docker docker-run release-artifacts require-api-key validate validate-examples bench dep-audit help
+.PHONY: build build-mcp-gateway build-llm-proxy test test-all lint run clean docker docker-run release-artifacts require-api-key validate validate-examples bench dep-audit i18n-check i18n-status i18n-review help
 
 # Binary name
 BINARY=vanzik
 MCP_GATEWAY_BINARY=vanzik-mcp-gateway
 LLM_PROXY_BINARY=vanzik-llm-proxy
+# python3 on Windows can be the Microsoft Store stub, which runs nothing.
+PYTHON ?= $(shell python3 -c "" 2>/dev/null && echo python3 || echo python)
 VERSION=2.1.1
 COMMIT=$(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 LDFLAGS=-ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT)"
@@ -54,6 +56,19 @@ validate-examples: build
 		./$(BINARY) validate --strict --policy $$f; \
 	done
 	@echo "All example policies valid."
+
+## i18n-check: Check the Chinese docs (fails on broken ones, warns on outdated ones)
+i18n-check:
+	$(PYTHON) scripts/architecture-dark.py --check
+	$(PYTHON) scripts/i18n.py check
+
+## i18n-status: List every document and the state of its Chinese translation
+i18n-status:
+	$(PYTHON) scripts/i18n.py status
+
+## i18n-review: Record a translation as reviewed (DOC="docs/API.md ...")
+i18n-review:
+	$(PYTHON) scripts/i18n.py review $(DOC)
 
 ## docker: Build Docker image
 docker:

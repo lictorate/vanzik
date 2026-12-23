@@ -1,5 +1,7 @@
 # HTTP API Reference
 
+**English** | [简体中文](zh-CN/API.md)
+
 Every endpoint Vanzik exposes, with auth requirements, request/response shapes, and status codes. Source: `pkg/proxy/server.go`, `pkg/proxy/auth.go`, `pkg/proxy/tenant.go`.
 
 ```

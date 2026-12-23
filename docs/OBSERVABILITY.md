@@ -1,5 +1,7 @@
 # Observability
 
+**English** | [简体中文](zh-CN/OBSERVABILITY.md)
+
 Everything Vanzik exposes for monitoring: the `/metrics` endpoint, `/api/stats`, response-header timings, and example Prometheus / alerting rules.
 
 Source of truth: `pkg/metrics/metrics.go`.

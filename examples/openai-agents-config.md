@@ -1,5 +1,7 @@
 # OpenAI Agents SDK — Vanzik adapter
 
+**English** | [简体中文](../docs/zh-CN/examples/openai-agents-config.md)
+
 A minimal OpenAI Agents SDK agent (one agent, one shell tool) whose
 function tool is gated by the Vanzik Python adapter. `guard_tools`
 returns copies of the agent's `FunctionTool`s that call `Guard.check`
@@ -23,15 +25,30 @@ before the tool body runs, so a denied call never executes.
 
 ## What this config does
 
-```
-Runner.run(agent) ──► model (OpenAI) ──► tool call run_shell({"command": ...})
-                                                   │
-                                     gated FunctionTool.on_invoke_tool
-                                                   │
-                         http://127.0.0.1:8080/v1/check (central Vanzik)
-                                                   │
-                          ALLOW ──► run_shell runs, result goes to the model
-                          DENY / REQUIRE_APPROVAL ──► Runner.run raises
+```mermaid
+flowchart TB
+    accTitle: Gated tools in the OpenAI Agents SDK
+    accDescr: Model traffic goes straight to OpenAI. Each guarded tool asks the Vanzik server before it runs.
+    model["OpenAI model"]
+    runner["Runner.run"]
+    tool["Guarded tool"]
+    server["Vanzik server<br/>127.0.0.1:8080"]
+    runs["run_shell runs"]
+    raises["Runner.run raises"]
+    model <-->|"not gated"| runner
+    runner -->|"tool call"| tool
+    tool <-->|"check, decision"| server
+    tool -->|"ALLOW"| runs
+    tool -->|"DENY or<br/>REQUIRE_APPROVAL"| raises
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    classDef allow fill:#2da44e26,stroke:#2da44e,stroke-width:2px
+    classDef deny fill:#e5534b26,stroke:#e5534b,stroke-width:2px
+    class model,runner neutral
+    class tool,server vanzik
+    class runs allow
+    class raises deny
 ```
 
 Only the tools pass through Vanzik; the model traffic goes straight

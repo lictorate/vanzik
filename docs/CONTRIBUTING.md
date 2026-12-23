@@ -1,5 +1,7 @@
 # Contributing to Vanzik
 
+**English** | [简体中文](zh-CN/CONTRIBUTING.md)
+
 Thanks for your interest in making AI agents safer. Here's how to get involved.
 
 ## Development Setup
@@ -76,7 +78,7 @@ This updates:
 | `docs/DEPLOYMENT.md` | Compose and Kubernetes example image tags |
 | `docs/CLI.md` | `vanzik version` example output |
 
-The script then checks that no file still carries the old version in its canonical spot, and exits non-zero if one does. It doesn't touch `CHANGELOG.md`, `docs/releases/`, or `SECURITY.md`, so before you commit the bump, also:
+The Chinese copies of these documents in `docs/zh-CN/` are updated with them. The script then checks that no file still carries the old version in its canonical spot, and exits non-zero if one does. It doesn't touch `CHANGELOG.md`, `docs/releases/`, or `SECURITY.md`, so before you commit the bump, also:
 
 - Add the release's section to `CHANGELOG.md` and write `docs/releases/vX.Y.Z.md`.
 - On a **minor or major** bump, update the Supported Versions table and the "currently X.Y.x" line in `SECURITY.md`, which support only the latest minor line.
@@ -219,6 +221,32 @@ make bench   # compare allocations per op before and after your change
 - Keep packages small and focused
 - Prefer explicit error handling over panics
 - Write table-driven tests where possible
+
+## Diagrams
+
+Diagrams in `docs/` and `examples/` are Mermaid blocks inside the Markdown. GitHub renders them, and the website renders the same blocks at sync time, so there is no second copy to update. Check a diagram against the code when you change either one.
+
+- **IDs:** short lowercase English words (`gateway`, `server`), the same for a component in every diagram, always with a separate quoted label. Translating a diagram then means changing labels only.
+- **Labels:** a few words. Explanations go in the text next to the diagram. Give each diagram an `accTitle` and `accDescr`.
+- **Colours:** copy the `classDef` lines from an existing diagram and set no theme, so it stays readable in light and dark. `vanzik` is Vanzik's own components, `neutral` everything else, and `allow` / `deny` / `hold` are decisions. Always write the decision out too.
+- **Syntax:** flowcharts, sequence and state diagrams only. GitHub's Mermaid is older than the latest release.
+
+To render every diagram in a file locally (needs Node; writes only to the output folder). The first run downloads a browser; to use an installed Chrome or Edge instead, set `PUPPETEER_SKIP_DOWNLOAD=1` and `PUPPETEER_EXECUTABLE_PATH`:
+
+```bash
+mkdir -p /tmp/diagrams
+npx -y @mermaid-js/mermaid-cli -i docs/MCP_GATEWAY.md -o /tmp/diagrams/MCP_GATEWAY.md
+```
+
+The README diagram is an SVG because pkg.go.dev shows the README too and doesn't render Mermaid. Edit `docs/assets/architecture-light.svg` by hand, then generate the dark and Chinese versions (translated labels are in the script); `--check` reports a stale one:
+
+```bash
+python scripts/architecture-dark.py
+```
+
+## Translations
+
+The documentation is also in Simplified Chinese, in `README.zh-CN.md` and `docs/zh-CN/`. English is the source: you can change it without touching the translation, and an outdated translation never blocks a merge. `make i18n-check` lists what is outdated and fails on broken links, changed code examples and diagrams that no longer match. Updating a translation, the glossary and what is covered: [`zh-CN/TRANSLATING.md`](zh-CN/TRANSLATING.md).
 
 ## Policy Contributions
 

@@ -1,5 +1,7 @@
 # Dashboard Guide
 
+**English** | [简体中文](zh-CN/DASHBOARD.md)
+
 The embedded web UI at `/dashboard`. Zero-dep HTML/JS bundled in the binary — no separate frontend to deploy.
 
 ![Vanzik dashboard layout](assets/dashboard.svg)

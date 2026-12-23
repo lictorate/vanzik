@@ -1,5 +1,7 @@
 # Migration Guide
 
+**English** | [简体中文](zh-CN/MIGRATION.md)
+
 This document tells operators what to expect when upgrading between Vanzik releases. Every release that changes on-disk state, default behavior, or a contract operators may depend on gets a section here.
 
 **Upgrading from AgentGuard 1.x?** Before 2.0 this project was called AgentGuard. Read [v1.x to v2.0](#v1x-to-v20): it explains what the 2.0 installers move for you, including the coding-agent hooks that still run the `agentguard` program. The sections before it describe releases made under the AgentGuard name and use the names of their time.

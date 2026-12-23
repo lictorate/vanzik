@@ -1,5 +1,7 @@
 # FAQ
 
+**English** | [简体中文](zh-CN/FAQ.md)
+
 Questions that come up often in issues and conversations. For symptom-keyed debugging see [`TROUBLESHOOTING.md`](TROUBLESHOOTING.md).
 
 ---

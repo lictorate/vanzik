@@ -1,5 +1,7 @@
 # Cline — Vanzik MCP Gateway
 
+**English** | [简体中文](../docs/zh-CN/examples/cline-config.md)
+
 Drop-in `cline_mcp_settings.json` that routes Cline's MCP tool calls
 through the Vanzik gateway. Cline (formerly Claude Dev) is a VS Code
 extension that exposes an autonomous agent in the editor; this config
@@ -36,11 +38,22 @@ forks of VS Code use a different parent directory (e.g.
 
 ## What this config does
 
-```
-VS Code (Cline panel) ──stdio──► vanzik-mcp-gateway ──► fs / fetch / github upstreams
-                                          │
-                                          └─HTTP──► http://127.0.0.1:8080/v1/check
-                                                    (policy / audit / dashboard)
+```mermaid
+flowchart TB
+    accTitle: Cline through the MCP gateway
+    accDescr: Cline talks to the gateway over stdio. The gateway checks each tool call with the Vanzik server and forwards the allowed ones.
+    host["Cline"]
+    gateway["vanzik-mcp-gateway"]
+    server["Vanzik server<br/>127.0.0.1:8080"]
+    tools["MCP servers<br/>fs, fetch, github"]
+    host <-->|"stdio"| gateway
+    gateway <-->|"check, decision"| server
+    gateway <-->|"allowed calls"| tools
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class host,tools neutral
+    class gateway,server vanzik
 ```
 
 The Cline-specific keys:
