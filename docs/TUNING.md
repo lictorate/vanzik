@@ -1,5 +1,7 @@
 # Tuning Knobs
 
+**English** | [简体中文](zh-CN/TUNING.md)
+
 Every setting that changes Vanzik's runtime behavior, grouped by how you change it. Ordered from safest to most surgical.
 
 ---

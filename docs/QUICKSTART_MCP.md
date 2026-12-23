@@ -1,5 +1,7 @@
 # MCP Gateway Quickstart (90 seconds)
 
+**English** | [简体中文](zh-CN/QUICKSTART_MCP.md)
+
 You'll go from "Claude Desktop talks to MCP servers" to "Claude Desktop
 talks to MCP servers, gated by a policy file" in under 90 seconds.
 

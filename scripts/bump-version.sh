@@ -26,6 +26,7 @@
 #   docs/LLM_API_PROXY.md                      — `vanzik-llm-proxy/X.Y.Z openai-python` (User-Agent example)
 #   docs/DEPLOYMENT.md                         — Compose/Kubernetes example image tags
 #   docs/CLI.md                                — `vanzik version` example output
+#   docs/zh-CN/ copies of the docs above       — the same examples
 #
 # Portability: uses perl -i -pe for in-place edit. perl is present on macOS
 # (BSD) and Linux out of the box, unlike -i with no suffix (GNU sed only).
@@ -87,6 +88,15 @@ REPLACEMENTS=(
   'docs/LLM_API_PROXY.md|s/(vanzik-llm-proxy\/)[0-9]+\.[0-9]+\.[0-9]+( openai-python)/${1}'"$NEW"'${2}/'
   'docs/DEPLOYMENT.md|s/(image: (?:registry\.example\.com\/|ghcr\.io\/lictorate\/)?vanzik:)[0-9]+\.[0-9]+\.[0-9]+/${1}'"$NEW"'/'
   'docs/CLI.md|s/(^# vanzik )[0-9]+\.[0-9]+\.[0-9]+( \()/${1}'"$NEW"'${2}/'
+  # The Chinese copies carry the same examples.
+  'docs/zh-CN/SETUP.md|s/("version":")[0-9]+\.[0-9]+\.[0-9]+(")/${1}'"$NEW"'${2}/'
+  'docs/zh-CN/API.md|s/("version":\s*")[0-9]+\.[0-9]+\.[0-9]+(")/${1}'"$NEW"'${2}/'
+  'docs/zh-CN/MCP_GATEWAY.md|s/("version":\s*")[0-9]+\.[0-9]+\.[0-9]+(")/${1}'"$NEW"'${2}/'
+  'docs/zh-CN/PROXY_ARCHITECTURE.md|s/("version":\s*")[0-9]+\.[0-9]+\.[0-9]+(")/${1}'"$NEW"'${2}/'
+  'docs/zh-CN/PROXY_ARCHITECTURE.md|s/(vanzik-mcp-gateway )[0-9]+\.[0-9]+\.[0-9]+( \()/${1}'"$NEW"'${2}/'
+  'docs/zh-CN/LLM_API_PROXY.md|s/(vanzik-llm-proxy\/)[0-9]+\.[0-9]+\.[0-9]+( openai-python)/${1}'"$NEW"'${2}/'
+  'docs/zh-CN/DEPLOYMENT.md|s/(image: (?:registry\.example\.com\/|ghcr\.io\/lictorate\/)?vanzik:)[0-9]+\.[0-9]+\.[0-9]+/${1}'"$NEW"'/'
+  'docs/zh-CN/CLI.md|s/(^# vanzik )[0-9]+\.[0-9]+\.[0-9]+( \()/${1}'"$NEW"'${2}/'
 )
 
 for entry in "${REPLACEMENTS[@]}"; do
@@ -151,6 +161,13 @@ TRACKED=(
   docs/LLM_API_PROXY.md
   docs/DEPLOYMENT.md
   docs/CLI.md
+  docs/zh-CN/SETUP.md
+  docs/zh-CN/API.md
+  docs/zh-CN/MCP_GATEWAY.md
+  docs/zh-CN/PROXY_ARCHITECTURE.md
+  docs/zh-CN/LLM_API_PROXY.md
+  docs/zh-CN/DEPLOYMENT.md
+  docs/zh-CN/CLI.md
 )
 grep -Hn "$OLD" "${TRACKED[@]}" 2>/dev/null || echo "  (none)"
 
@@ -207,6 +224,14 @@ check_canonical 'docs/PROXY_ARCHITECTURE.md'                "vanzik-mcp-gateway 
 check_canonical 'docs/LLM_API_PROXY.md'                     "vanzik-llm-proxy/$OLD openai-python"
 check_canonical 'docs/DEPLOYMENT.md'                        "image: (registry\.example\.com/|ghcr\.io/lictorate/)?vanzik:$OLD"
 check_canonical 'docs/CLI.md'                               "^# vanzik $OLD \\("
+check_canonical 'docs/zh-CN/SETUP.md'                             "\"version\":\"$OLD\""
+check_canonical 'docs/zh-CN/API.md'                               "\"version\":\s*\"$OLD\""
+check_canonical 'docs/zh-CN/MCP_GATEWAY.md'                       "\"version\":\s*\"$OLD\""
+check_canonical 'docs/zh-CN/PROXY_ARCHITECTURE.md'                "\"version\":\s*\"$OLD\""
+check_canonical 'docs/zh-CN/PROXY_ARCHITECTURE.md'                "vanzik-mcp-gateway $OLD \\("
+check_canonical 'docs/zh-CN/LLM_API_PROXY.md'                     "vanzik-llm-proxy/$OLD openai-python"
+check_canonical 'docs/zh-CN/DEPLOYMENT.md'                        "image: (registry\.example\.com/|ghcr\.io/lictorate/)?vanzik:$OLD"
+check_canonical 'docs/zh-CN/CLI.md'                               "^# vanzik $OLD \\("
 
 if [ "$LEFTOVER" -ne 0 ]; then
   echo "Error: at least one canonical declaration still references $OLD — fix the script" >&2

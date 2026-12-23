@@ -1,5 +1,7 @@
 # Deploying Vanzik in Production
 
+**English** | [简体中文](zh-CN/DEPLOYMENT.md)
+
 This guide covers what you **must** get right before exposing Vanzik beyond `localhost`:
 
 1. [Setting an API key](#1-always-set-an-api-key) (and what happens if you do not)
@@ -8,6 +10,37 @@ This guide covers what you **must** get right before exposing Vanzik beyond `loc
 4. [Understanding the unauthenticated `/v1/check` endpoint](#4-v1check-is-intentionally-open)
 5. [Deploying the MCP Gateway and LLM API Proxy](#5-deploying-the-mcp-gateway-and-llm-api-proxy-v05)
 6. [Outbound connections](#6-outbound-connections)
+
+```mermaid
+flowchart TB
+    accTitle: Production deployment
+    accDescr: Gates run on each agent host and call the Vanzik server through a TLS reverse proxy. The server connects out only to the store and the notifiers.
+    subgraph agenthost["Each agent host"]
+        agent["Agent"]
+        gates["MCP gateway, LLM proxy"]
+    end
+    approver["Approver<br/>browser, CLI"]
+    upstream["MCP servers,<br/>LLM provider"]
+    tls["TLS reverse proxy"]
+    server["Vanzik server"]
+    data[("Audit log, store")]
+    notifiers["Slack, webhooks<br/>optional"]
+    agent <-->|"stdio, loopback"| gates
+    agent -->|"SDK and hook<br/>checks, HTTPS"| tls
+    gates <-->|"traffic"| upstream
+    gates -->|"checks, HTTPS"| tls
+    approver -->|"HTTPS"| tls
+    tls -->|"HTTP"| server
+    server --> data
+    server -.-> notifiers
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    classDef zone fill:#6b74820d,stroke:#6b7482,stroke-dasharray:4 3
+    class agent,upstream,approver,tls,data,notifiers neutral
+    class gates,server vanzik
+    class agenthost zone
+```
 
 Each section shows the exact flag/setting, the failure mode if you skip it, and a worked example.
 

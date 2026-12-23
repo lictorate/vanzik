@@ -1,5 +1,7 @@
 # Vanzik Python SDK
 
+**English** | [简体中文](https://github.com/lictorate/vanzik/blob/master/docs/zh-CN/plugins/python/README.md)
+
 Lightweight Python client for [Vanzik](https://github.com/lictorate/vanzik) — the firewall for AI agents.
 
 - **Zero runtime dependencies** for the core SDK (stdlib `urllib`).

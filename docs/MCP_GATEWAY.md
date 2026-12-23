@@ -1,5 +1,7 @@
 # MCP Gateway
 
+**English** | [简体中文](zh-CN/MCP_GATEWAY.md)
+
 The `vanzik-mcp-gateway` binary brokers JSON-RPC between an MCP
 host (Claude Desktop, Cursor, Cline, Continue, Zed) and one or more
 downstream MCP servers, gating every `tools/call` through the policy
@@ -15,34 +17,30 @@ deployment topologies, fail-mode flag) see
 
 ## 1. Architecture
 
+```mermaid
+flowchart TB
+    accTitle: MCP gateway architecture
+    accDescr: The gateway sits between the MCP host and its MCP servers and asks the Vanzik server for a decision on every tool call.
+    host["MCP host<br/>Claude Desktop, Cursor"]
+    gateway["vanzik-mcp-gateway"]
+    server["Vanzik server<br/>policy, approvals, audit"]
+    local["Local MCP servers<br/>gateway subprocesses"]
+    remote["Remote MCP servers"]
+    host <-->|"JSON-RPC over stdio"| gateway
+    gateway <-->|"check, decision"| server
+    gateway <-->|"allowed calls<br/>stdio"| local
+    gateway <-->|"allowed calls<br/>Streamable HTTP"| remote
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class host,local,remote neutral
+    class gateway,server vanzik
 ```
-                       ┌──────────────────────────────────────┐
-                       │  MCP host (Claude Desktop, Cursor,…) │
-                       │   spawns the gateway as a subprocess │
-                       └───────────────────┬──────────────────┘
-                                           │ stdio (JSON-RPC, newline-delimited UTF-8)
-                                           │
-                       ┌───────────────────▼──────────────────┐
-                       │       vanzik-mcp-gateway        │
-                       │                                      │
-                       │  • dispatcher: route by ns prefix   │
-                       │  • policy: Engine.Check via         │
-                       │    --guard-url /v1/check (HTTP)     │
-                       │  • audit: none here; the central    │
-                       │    server audits each /v1/check     │
-                       │  • upstream pool (one per ns):      │
-                       │    • subprocess.Popen + reader/     │
-                       │      writer goroutines              │
-                       │    • reconnect-with-backoff         │
-                       └───┬─────────────────┬────────────────┘
-                           │                 │           …
-            stdio          │                 │ stdio
-                           │                 │
-                ┌──────────▼─────┐  ┌────────▼────────┐
-                │ fs MCP server  │  │ github MCP server│
-                │ (filesystem)   │  │                 │
-                └────────────────┘  └─────────────────┘
-```
+
+The gateway routes by namespace prefix, keeps one upstream per namespace
+and reconnects a failed one with backoff (§ 7). It evaluates no policy and
+writes no audit entry itself: the central server does both for each
+`POST /v1/t/<tenant>/check`.
 
 The gateway is **a single Go process** with one stdio in (the MCP host)
 and N stdio out subprocesses (downstream MCP servers). Remote servers
@@ -298,6 +296,39 @@ The gateway:
 5. Relays the upstream's response to the host **verbatim**.
 
 ### 4.4 Policy mapping — the dual-check decision
+
+```mermaid
+flowchart TB
+    accTitle: Lifecycle of a tools/call in strict mode
+    accDescr: A call is forwarded only if its namespace is reachable, its arguments do not conflict, and every policy check returns ALLOW.
+    request["tools/call from the host"]
+    route["Find the MCP server<br/>by namespace"]
+    alias["Look for conflicting<br/>argument names"]
+    first["Check 1<br/>mcp_tool scope"]
+    second["Check 2<br/>mapped scope"]
+    failed["JSON-RPC error"]
+    refused["Refused: isError result"]
+    forward["Forwarded to<br/>the MCP server"]
+    request --> route
+    route -->|"unknown<br/>or down"| failed
+    route -->|"found"| alias
+    alias -->|"conflict: DENY"| refused
+    alias -->|"none"| first
+    first -->|"not ALLOW"| refused
+    first -->|"ALLOW, tool in<br/>tool_scope_map"| second
+    first -->|"ALLOW,<br/>not mapped"| forward
+    second -->|"not ALLOW"| refused
+    second -->|"ALLOW"| forward
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    classDef allow fill:#2da44e26,stroke:#2da44e,stroke-width:2px
+    classDef deny fill:#e5534b26,stroke:#e5534b,stroke-width:2px
+    class request,failed neutral
+    class route,alias,first,second vanzik
+    class forward allow
+    class refused deny
+```
 
 **Recommendation: dual-check by default.** Each `tools/call` results in
 **two** `Engine.Check` calls, each a `/v1/check` request to the central

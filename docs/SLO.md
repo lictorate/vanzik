@@ -1,5 +1,7 @@
 # Service Level Objectives — Vanzik v2.0
 
+**English** | [简体中文](zh-CN/SLO.md)
+
 **Status:** baseline established (§Baseline below).
 Targets below are operational expectations for a single-replica
 deployment running the in-process file-backed audit logger (the default);

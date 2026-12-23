@@ -1,5 +1,7 @@
 # Vanzik TypeScript SDK
 
+**English** | [简体中文](https://github.com/lictorate/vanzik/blob/master/docs/zh-CN/plugins/typescript/README.md)
+
 TypeScript / JavaScript client for [Vanzik](https://github.com/lictorate/vanzik) — the firewall for AI agents.
 
 - **Zero runtime dependencies.** Uses native `fetch` + `AbortController`.

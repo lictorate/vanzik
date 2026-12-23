@@ -1,5 +1,7 @@
 # CLI Reference
 
+**English** | [简体中文](zh-CN/CLI.md)
+
 Every `vanzik` (central server) subcommand, every flag, every env-var fallback. Source of truth: `cmd/vanzik/main.go` and `cmd/vanzik/cli.go`.
 
 > **Scope:** this page documents the `vanzik` binary — the central server that owns the policy engine, audit log, approval queue, and dashboard. For the wire-level proxy binaries see [`MCP_GATEWAY.md`](MCP_GATEWAY.md) (`vanzik-mcp-gateway`) and [`LLM_API_PROXY.md`](LLM_API_PROXY.md) (`vanzik-llm-proxy`).

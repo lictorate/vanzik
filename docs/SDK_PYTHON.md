@@ -1,5 +1,7 @@
 # Python SDK — Deep Reference
 
+**English** | [简体中文](zh-CN/SDK_PYTHON.md)
+
 Companion to the short [`plugins/python/README.md`](../plugins/python/README.md). This page covers the details you need when things go sideways: fail modes, timeouts, exception semantics, adapter internals, and testing patterns.
 
 Package on PyPI: `vanzik`. Import name: `vanzik`. Before 2.0 the package was `agentguardproxy`, imported as `agentguard` (see [`MIGRATION.md`](MIGRATION.md#v1x-to-v20)).

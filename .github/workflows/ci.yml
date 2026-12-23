@@ -144,6 +144,20 @@ jobs:
   # on purpose: Vanzik is a security product and cannot ship with a
   # known-reachable advisory. If govulncheck fires, fix the advisory before
   # merging (bump the dep, or refactor away the call site).
+  i18n:
+    # Broken links, changed code examples and diverging diagrams in the
+    # translated docs fail; outdated translations only annotate the run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # An outdated translation is compared with the English it was
+          # reviewed against, which is an older blob.
+          fetch-depth: 0
+
+      - name: Check translated documentation
+        run: make i18n-check
+
   vulncheck:
     runs-on: ubuntu-latest
     steps:

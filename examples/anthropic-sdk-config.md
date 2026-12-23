@@ -1,5 +1,7 @@
 # Anthropic Python SDK — Vanzik LLM API Proxy
 
+**English** | [简体中文](../docs/zh-CN/examples/anthropic-sdk-config.md)
+
 Same shape as [`openai-sdk-config.md`](./openai-sdk-config.md) but for
 the Anthropic Python SDK. The proxy speaks both `/v1/chat/completions`
 (OpenAI) and `/v1/messages` (Anthropic) on the same listen address —
@@ -29,16 +31,22 @@ one proxy, two providers.
 
 ## What this config does
 
-```
-your script ──► Anthropic SDK ──► http://127.0.0.1:8081/v1/messages
-                                              │
-                                    (vanzik-llm-proxy)
-                                              │
-                            ┌─────────────────┼─────────────────────┐
-                            │                                       │
-                            ▼                                       ▼
-       http://127.0.0.1:8080/v1/check          https://api.anthropic.com/v1/messages
-       (central Vanzik server)             (the real upstream)
+```mermaid
+flowchart TB
+    accTitle: The Anthropic SDK through the LLM API proxy
+    accDescr: The Anthropic SDK sends model calls to the proxy, which forwards them and checks each tool call in the response with the Vanzik server.
+    client["Your script<br/>Anthropic SDK"]
+    proxy["vanzik-llm-proxy<br/>127.0.0.1:8081"]
+    server["Vanzik server<br/>127.0.0.1:8080"]
+    provider["api.anthropic.com"]
+    client <-->|"model calls"| proxy
+    proxy <-->|"check, decision"| server
+    proxy <-->|"forwarded calls"| provider
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class client,provider neutral
+    class proxy,server vanzik
 ```
 
 The proxy buffers `tool_use` content blocks (between

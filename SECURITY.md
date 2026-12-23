@@ -1,5 +1,7 @@
 # Security Policy
 
+**English** | [简体中文](docs/zh-CN/SECURITY.md)
+
 Vanzik is a defensive-security tool, so we take vulnerabilities in the
 proxy, SDKs, and adapters seriously. This document explains which versions
 receive security fixes and how to report a vulnerability privately.

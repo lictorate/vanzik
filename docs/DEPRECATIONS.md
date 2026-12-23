@@ -1,5 +1,7 @@
 # Deprecations
 
+**English** | [简体中文](zh-CN/DEPRECATIONS.md)
+
 This file is the single source of truth for features that are on the way out of Vanzik. Every deprecation lands here in the same commit that introduces it.
 
 ## How this table is used

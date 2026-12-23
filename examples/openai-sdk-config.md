@@ -1,5 +1,7 @@
 # OpenAI Python SDK — Vanzik LLM API Proxy
 
+**English** | [简体中文](../docs/zh-CN/examples/openai-sdk-config.md)
+
 Drop-in script that drives the official `openai` Python client through
 `vanzik-llm-proxy`, which gates every tool call inside the response
 stream against your Vanzik policy before it reaches your code.
@@ -24,17 +26,22 @@ stream against your Vanzik policy before it reaches your code.
 
 ## What this config does
 
-```
-your script ──► OpenAI SDK ──► http://127.0.0.1:8081/v1/...
-                                           │
-                                  (vanzik-llm-proxy)
-                                           │
-                          ┌────────────────┼─────────────────┐
-                          │                                  │
-                          ▼                                  ▼
-       http://127.0.0.1:8080/v1/check         https://api.openai.com/v1/...
-       (central Vanzik server, runs       (the real upstream)
-        Engine.Check on every tool call)
+```mermaid
+flowchart TB
+    accTitle: The OpenAI SDK through the LLM API proxy
+    accDescr: The OpenAI SDK sends model calls to the proxy, which forwards them and checks each tool call in the response with the Vanzik server.
+    client["Your script<br/>OpenAI SDK"]
+    proxy["vanzik-llm-proxy<br/>127.0.0.1:8081"]
+    server["Vanzik server<br/>127.0.0.1:8080"]
+    provider["api.openai.com"]
+    client <-->|"model calls"| proxy
+    proxy <-->|"check, decision"| server
+    proxy <-->|"forwarded calls"| provider
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class client,provider neutral
+    class proxy,server vanzik
 ```
 
 Every `chat.completions.create(...)` call still talks to OpenAI. Tool

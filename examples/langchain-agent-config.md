@@ -1,5 +1,7 @@
 # LangChain — Vanzik LLM API Proxy
 
+**English** | [简体中文](../docs/zh-CN/examples/langchain-agent-config.md)
+
 A minimal LangChain agent (`langchain_openai.ChatOpenAI` + a Python
 tool bound via `bind_tools`) wired through the Vanzik LLM API
 Proxy. Existing LangChain code that uses the OpenAI provider works
@@ -31,14 +33,22 @@ var).
 
 ## What this config does
 
-```
-your script ──► LangChain ChatOpenAI ──► OpenAI SDK ──► http://127.0.0.1:8081/v1
-                                                                   │
-                                                          (vanzik-llm-proxy)
-                                                                   │
-                                                ┌──────────────────┴──────────────┐
-                                                ▼                                  ▼
-                                  central server /v1/check        api.openai.com
+```mermaid
+flowchart TB
+    accTitle: LangChain through the LLM API proxy
+    accDescr: LangChain sends model calls to the proxy, which forwards them and checks each tool call in the response with the Vanzik server.
+    client["Your script<br/>LangChain ChatOpenAI"]
+    proxy["vanzik-llm-proxy<br/>127.0.0.1:8081"]
+    server["Vanzik server<br/>127.0.0.1:8080"]
+    provider["api.openai.com"]
+    client <-->|"model calls"| proxy
+    proxy <-->|"check, decision"| server
+    proxy <-->|"forwarded calls"| provider
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class client,provider neutral
+    class proxy,server vanzik
 ```
 
 LangChain's `ChatOpenAI(base_url=...)` constructor sets the underlying

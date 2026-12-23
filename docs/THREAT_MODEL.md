@@ -1,5 +1,7 @@
 # Threat Model
 
+**English** | [简体中文](zh-CN/THREAT_MODEL.md)
+
 This document states who Vanzik defends against, what it trusts, and what it deliberately does not attempt. It is written from the code: every defence named below points at the function that implements it, and every non-goal is one the README or a design decision already records. Treat it as binding — a change that moves an actor across a boundary is a security decision, not a refactor.
 
 Related: [`README.md` § Limitations & Threat Model](../README.md#limitations--threat-model) (the short form), [`SECURITY.md`](../SECURITY.md) (reporting, out-of-scope list), [`DEPLOYMENT.md`](DEPLOYMENT.md) (the flags that move the boundaries).
@@ -89,20 +91,40 @@ The enforcement server initiates only the connections the operator configured: t
 
 ## Trust boundaries in one picture
 
-```
-   untrusted            semi-trusted             trusted
- ┌──────────┐  stream  ┌──────────────┐          ┌────────────┐
- │ LLM      │ ───────► │ LLM proxy    │ /v1/check│ vanzik │ ◄── operator
- │ provider │ ◄─────── │ (gate)       │ ───────► │ server     │ ◄── approver
- └──────────┘          └──────────────┘          │ (policy,   │
- ┌──────────┐  frames  ┌──────────────┐          │  approvals,│ ◄── store (--store-dsn)
- │ MCP      │ ◄──────► │ MCP gateway  │ ───────► │  audit)    │ ──► notifiers
- │ server   │          │ (gate)       │          └────────────┘
- └──────────┘          └──────────────┘               ▲
- ┌──────────┐   guard.check(...)                      │ advisory — the agent
- │ agent    │ ────────────────────────────────────────┘ process decides to call
- │ (model)  │  ── shells out / other base URL ──► out of scope (OS sandboxing)
- └──────────┘
+```mermaid
+flowchart TB
+    accTitle: Vanzik trust boundaries
+    accDescr: Input from the agent is untrusted. The gates and the server are run by the operator. MCP servers are untrusted and the LLM provider is semi-trusted.
+    tools["MCP servers<br/>untrusted"]
+    agent["Agent and model<br/>untrusted"]
+    provider["LLM provider<br/>semi-trusted"]
+    outside["Shell, other endpoints<br/>outside Vanzik"]
+    subgraph operated["Trusted"]
+        gateway["MCP gateway"]
+        proxy["LLM proxy"]
+        server["Vanzik server"]
+        store[("Store")]
+        human["Operator, approver"]
+    end
+    tools <--> gateway
+    agent -->|"tool calls"| gateway
+    agent -->|"model calls"| proxy
+    provider <--> proxy
+    agent -.->|"SDK and<br/>hook checks"| server
+    agent -.->|"bypass"| outside
+    gateway -->|"check"| server
+    proxy -->|"check"| server
+    server --> store
+    human --> server
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    classDef deny fill:#e5534b26,stroke:#e5534b,stroke-width:2px
+    classDef zone fill:#6b74820d,stroke:#6b7482,stroke-dasharray:4 3
+    class agent,tools,provider,human,store neutral
+    class gateway,proxy,server vanzik
+    class outside deny
+    class operated zone
 ```
 
 Enforcement is only as strong as the operator's control over the agent's environment (`OPENAI_BASE_URL`, MCP client config, network egress). The SDK layer is opt-in and therefore advisory; it exists for offline scripts and custom transports and should be paired with a wire-level layer whenever both apply.

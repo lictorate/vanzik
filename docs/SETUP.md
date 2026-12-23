@@ -1,5 +1,7 @@
 # Local Setup Guide
 
+**English** | [简体中文](zh-CN/SETUP.md)
+
 Get Vanzik running on your machine in under 5 minutes.
 
 ## Prerequisites

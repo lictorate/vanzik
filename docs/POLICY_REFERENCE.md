@@ -1,5 +1,7 @@
 # Policy Reference
 
+**English** | [简体中文](zh-CN/POLICY_REFERENCE.md)
+
 Canonical reference for the Vanzik policy YAML format.
 
 Source of truth: `pkg/policy/engine.go` (types) and `pkg/policy/engine.go:Engine.Check` (evaluation). Examples here are the shapes the Go YAML decoder accepts — unknown keys are silently ignored.
@@ -556,7 +558,47 @@ See [`docs/CONFIG.md`](CONFIG.md) for rationale and [`docs/TUNING.md`](TUNING.md
 
 ## Evaluation order
 
-For a single `POST /v1/check` call:
+```mermaid
+flowchart TB
+    accTitle: Policy evaluation order
+    accDescr: A valid approval replay answers first. Then the rate limit, deny rules, approval rules and allow rules are tried in order. No match is a deny.
+    request["POST /v1/check"]
+    replay["approval_id"]
+    rate["Rate limit"]
+    denies["deny rules"]
+    holds["require_approval rules"]
+    allows["allow rules"]
+    recorded["The approval's decision"]
+    denied["DENY"]
+    held["REQUIRE_APPROVAL"]
+    allowed["ALLOW"]
+    request --> replay
+    replay -->|"valid"| recorded
+    replay -->|"absent or<br/>not valid"| rate
+    rate -->|"exceeded"| denied
+    rate -->|"within limit"| denies
+    denies -->|"match"| denied
+    denies -->|"no match"| holds
+    holds -->|"match"| held
+    holds -->|"no match"| allows
+    allows -->|"match"| allowed
+    allows -->|"no match:<br/>default deny"| denied
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    classDef allow fill:#2da44e26,stroke:#2da44e,stroke-width:2px
+    classDef deny fill:#e5534b26,stroke:#e5534b,stroke-width:2px
+    classDef hold fill:#c6902626,stroke:#c69026,stroke-width:2px
+    class request,recorded neutral
+    class replay,rate,denies,holds,allows vanzik
+    class allowed allow
+    class denied deny
+    class held hold
+```
+
+A request with an `approval_id` is looked up before anything else: a pending approval returns `REQUIRE_APPROVAL` with the same id, and a resolved one that matches the request returns its decision (`allow:approved` or `deny:approved`). An id that is unknown, spent, expired or for a different request is ignored. See [`APPROVAL_WORKFLOW.md`](APPROVAL_WORKFLOW.md#one-shot-consumption-and-validity).
+
+Otherwise, for a single `POST /v1/check` call:
 
 1. **Rate limit** — if the RuleSet for the request's scope has a `rate_limit`, consume a token. Exceeded → synthetic `DENY deny:ratelimit:<scope>`.
 2. **Normalize request** — strip C0 control bytes from `Command/Action/Domain/URL`. For `Path`, also single-pass URL-decode `%HH`.

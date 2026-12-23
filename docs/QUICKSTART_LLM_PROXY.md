@@ -1,5 +1,7 @@
 # LLM API Proxy Quickstart (90 seconds)
 
+**English** | [简体中文](zh-CN/QUICKSTART_LLM_PROXY.md)
+
 You'll go from "OpenAI SDK calls api.openai.com directly" to "OpenAI
 SDK calls flow through Vanzik, with every tool call policy-gated"
 in under 90 seconds.

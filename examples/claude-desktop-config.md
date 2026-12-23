@@ -1,5 +1,7 @@
 # Claude Desktop — Vanzik MCP Gateway
 
+**English** | [简体中文](../docs/zh-CN/examples/claude-desktop-config.md)
+
 Drop-in `claude_desktop_config.json` that routes Claude Desktop's MCP tool
 calls through `vanzik-mcp-gateway`, which gates every tool call against
 your Vanzik policy before forwarding to the real downstream MCP server.
@@ -22,16 +24,22 @@ opens it in your default editor.
 
 ## What this config does
 
-```
-Claude Desktop ──stdio──► vanzik-mcp-gateway ──stdio──► server-filesystem (npx)
-                                  │                       ──stdio──► mcp-server-fetch (uvx)
-                                  │                       ──stdio──► github-mcp-server (docker)
-                                  │
-                                  └─HTTP──► http://127.0.0.1:8080/v1/check
-                                            (the central Vanzik server,
-                                             which evaluates policy + writes
-                                             the audit log + surfaces approvals
-                                             on the dashboard)
+```mermaid
+flowchart TB
+    accTitle: Claude Desktop through the MCP gateway
+    accDescr: Claude Desktop talks to the gateway over stdio. The gateway checks each tool call with the Vanzik server and forwards the allowed ones.
+    host["Claude Desktop"]
+    gateway["vanzik-mcp-gateway"]
+    server["Vanzik server<br/>127.0.0.1:8080"]
+    tools["MCP servers<br/>fs, fetch, github"]
+    host <-->|"stdio"| gateway
+    gateway <-->|"check, decision"| server
+    gateway <-->|"allowed calls"| tools
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class host,tools neutral
+    class gateway,server vanzik
 ```
 
 The gateway namespaces tools per upstream — Claude sees `fs:read_text_file`,

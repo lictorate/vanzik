@@ -1,35 +1,35 @@
 # Approval Workflow — End to End
 
+**English** | [简体中文](zh-CN/APPROVAL_WORKFLOW.md)
+
 What happens from the moment a policy returns `REQUIRE_APPROVAL` to the moment the agent proceeds (or gives up). Useful when you're deciding approval timeouts, staffing a triage rotation, or wiring notifications.
 
 ---
 
 ## The 5-step lifecycle
 
-```
- Agent               Vanzik server           Human (dashboard / CLI / API)
- ─────               ──────────────────          ─────────────────────────────
-  │                   │                           │
-  │ 1. /v1/check ─────▶                           │
-  │                   │ evaluate policy           │
-  │                   │ → REQUIRE_APPROVAL        │
-  │                   │ ApprovalQueue.Add         │
-  │                   │ Notifier.Send ───────────▶│ (Slack / webhook / console)
-  │ ◀───── 200 OK ────│   approval_id, approval_url
-  │   decision=REQUIRE_APPROVAL                   │
-  │                   │                           │ 2. opens dashboard / uses CLI
-  │                   │                           │
-  │ 3. poll /v1/status/{id}  (every 2 s)          │
-  │  ──────────────▶  │                           │
-  │ ◀─ status:pending │                           │ 4. POST /v1/approve/{id}
-  │  ──────────────▶  │ ◀─────────────────────────│  (Bearer or session+CSRF)
-  │ ◀─ status:resolved│ Resolve(ALLOW)            │
-  │      decision:ALLOW    broadcast "resolved"   │
-  │                   │                           │
-  │ 5. re-run /v1/check (same params)             │
-  │  ──────────────▶  │ → ALLOW (cost reserves,   │
-  │  ◀──────────────  │    audit entry written)   │
-  │                   │                           │
+```mermaid
+sequenceDiagram
+    accTitle: Approval lifecycle
+    accDescr: A check needs approval, a person resolves it, and the agent replays the check with the approval id.
+    participant agent as Agent
+    participant server as Vanzik server
+    participant human as Approver
+    agent->>server: 1. POST /v1/check
+    server-->>agent: REQUIRE_APPROVAL, approval_id
+    server-)human: 2. Notification
+    loop Every 2 s until resolved
+        agent->>server: 3. GET /v1/status/{id}
+        server-->>agent: pending
+    end
+    human->>server: 4. Approve or deny
+    agent->>server: GET /v1/status/{id}
+    server-->>agent: resolved, ALLOW or DENY
+    opt Approved
+        agent->>server: 5. POST /v1/check with approval_id
+        server-->>agent: ALLOW, valid once
+        agent->>agent: Run the action
+    end
 ```
 
 Step numbering matches the sections below.
@@ -217,6 +217,26 @@ It does **not** unblock any waiter — the agent's SDK learns about the resoluti
 ### One-shot consumption and validity
 
 A resolved **ALLOW** is a single-use, time-boxed capability:
+
+```mermaid
+stateDiagram-v2
+    accTitle: Approval states
+    accDescr: A pending approval is approved or denied once. An approval is consumed by its first replay. Both resolutions expire.
+    state "Pending" as pending
+    state "Approved" as approved
+    state "Denied" as denied
+    state "Consumed" as consumed
+    state "Expired" as expired
+    [*] --> pending: REQUIRE_APPROVAL
+    pending --> approved: approve
+    pending --> denied: deny
+    approved --> consumed: first replay, ALLOW
+    approved --> expired: validity window ends
+    denied --> expired: validity window ends
+    denied --> denied: replay, DENY
+```
+
+Replaying a consumed or expired approval starts a fresh policy evaluation.
 
 - The first `/v1/check` retry carrying the `approval_id` (and matching the
   original request shape, including `meta.args_digest` when the original

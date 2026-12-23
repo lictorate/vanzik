@@ -1,5 +1,7 @@
 # CrewAI — Vanzik LLM API Proxy
 
+**English** | [简体中文](../docs/zh-CN/examples/crewai-agent-config.md)
+
 A minimal CrewAI Crew (one agent, one tool, one task) wired through
 the Vanzik LLM API Proxy by passing a CrewAI `LLM(...)` instance
 with `base_url=` set to the proxy. CrewAI delegates LLM calls to
@@ -28,26 +30,26 @@ client.
 
 ## What this config does
 
-```
-Crew.kickoff() ──► CrewAI Agent loop ──► CrewAI LLM(base_url=...)
-                                                   │
-                                                   ▼
-                                              LiteLLM client
-                                                   │
-                                                   ▼
-                              http://127.0.0.1:8081/v1/chat/completions
-                                                   │
-                                          (vanzik-llm-proxy)
-                                                   │
-                          ┌────────────────────────┼─────────────────────────┐
-                          ▼                                                  ▼
-        http://127.0.0.1:8080/v1/check               https://api.openai.com/...
-        (central Vanzik)                          (real upstream)
+```mermaid
+flowchart TB
+    accTitle: CrewAI through the LLM API proxy
+    accDescr: CrewAI sends model calls to the proxy, which forwards them and checks each tool call in the response with the Vanzik server.
+    client["Your crew<br/>CrewAI LLM client"]
+    proxy["vanzik-llm-proxy<br/>127.0.0.1:8081"]
+    server["Vanzik server<br/>127.0.0.1:8080"]
+    provider["api.openai.com"]
+    client <-->|"model calls"| proxy
+    proxy <-->|"check, decision"| server
+    proxy <-->|"forwarded calls"| provider
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class client,provider neutral
+    class proxy,server vanzik
 ```
 
 The CrewAI agent loop is unmodified. Each tool call the model emits
-inside a turn is gated by Vanzik before LiteLLM streams the
-response back to CrewAI.
+inside a turn is gated by Vanzik before the response reaches CrewAI.
 
 ## Setup (5 steps)
 

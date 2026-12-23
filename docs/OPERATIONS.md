@@ -1,8 +1,40 @@
 # Operations Guide
 
+**English** | [简体中文](zh-CN/OPERATIONS.md)
+
 Day-2 concerns for running Vanzik in production: log rotation, scaling, capacity limits, and restart semantics. Read [`docs/DEPLOYMENT.md`](DEPLOYMENT.md) first — this guide assumes you already have a correctly configured server.
 
 ---
+
+## How an audit entry is written
+
+```mermaid
+flowchart TB
+    accTitle: Life of an audit entry
+    accDescr: Entries go through a bounded queue to background writers that redact and store them. Entries that cannot be queued or written spill to an overflow file and are retried.
+    decision["Decision or resolution"]
+    queue["In-memory queue"]
+    writers["Background writers<br/>redact secrets"]
+    spill["Overflow file"]
+    log[("Audit log file<br/>seal, rotate")]
+    store[("Store backend")]
+    feed["Dashboard feed<br/>redacted"]
+    decision --> queue
+    decision --> feed
+    decision -.->|"queue full"| spill
+    queue --> writers
+    writers -->|"default"| log
+    writers -->|"audit-backend=store"| store
+    writers -.->|"write failed"| spill
+    spill -.->|"retried every 5 s"| queue
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class decision,feed,log,store,spill neutral
+    class queue,writers vanzik
+```
+
+The response to `/v1/check` never waits for this path, except with `--audit-buffered=false`, where the write is synchronous. Queue size, writers and the overflow file are set by `--audit-queue-size`, `--audit-workers` and `--audit-overflow-path` ([`CLI.md`](CLI.md)). Entries still in the queue are lost on a hard kill ([`THREAT_MODEL.md`](THREAT_MODEL.md#fail-open-versus-fail-closed)).
 
 ## Audit log rotation
 
@@ -111,6 +143,25 @@ Set `--store-dsn postgres://…` on every replica and give each a distinct
 on one host). Replicas then converge through background reconciliation every
 `--reconcile-interval` (default 2s); the enforcement hot path never waits on
 the database.
+
+```mermaid
+flowchart TB
+    accTitle: Replicas sharing state through PostgreSQL
+    accDescr: Each replica answers checks from its own memory and exchanges state with PostgreSQL in the background.
+    clients["Gateways, proxies,<br/>hooks, SDKs"]
+    replicaa["Replica A<br/>decides from memory"]
+    replicab["Replica B<br/>decides from memory"]
+    postgres[("PostgreSQL")]
+    clients -->|"check"| replicaa
+    clients -->|"check"| replicab
+    replicaa <-.->|"background<br/>sync"| postgres
+    replicab <-.->|"background<br/>sync"| postgres
+
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class clients,postgres neutral
+    class replicaa,replicab vanzik
+```
 
 What "shared" means, precisely:
 

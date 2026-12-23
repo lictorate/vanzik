@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="548" viewBox="0 0 860 548" role="img" aria-labelledby="title desc">
+  <title id="title">Vanzik 架构</title>
+  <desc id="desc">从智能体到 Vanzik 有四条路径。MCP 网关和 LLM 代理位于流量路径中；钩子和 SDK 由智能体调用。四者都向同一个 Vanzik 服务器请求决策。</desc>
+  <!-- Generated from architecture-light.svg by scripts/architecture-dark.py -->
+  <style>
+    text { font-family: -apple-system, "Segoe UI", Helvetica, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", sans-serif; fill: #1c2430; }
+    .title { font-size: 16px; font-weight: 600; }
+    .mono { font-family: ui-monospace, "Cascadia Mono", Consolas, Menlo, monospace; font-size: 15px; }
+    .sub { font-size: 14px; fill: #566173; }
+    .group { font-size: 14px; font-weight: 600; fill: #566173; }
+    .brand { font-size: 16px; font-weight: 700; fill: #96302c; }
+    .canvas { fill: #ffffff; stroke: #d5dbe3; }
+    .boundary { fill: #fbf6f5; stroke: #96302c; stroke-width: 1.5; }
+    .node { fill: #f4f6f9; stroke: #8b95a5; }
+    .gate { fill: #fffefe; stroke: #96302c; }
+    .server { fill: #f6e4e2; stroke: #96302c; stroke-width: 2; }
+    .flow { fill: none; stroke: #667080; stroke-width: 1.5; }
+    .check { fill: none; stroke: #96302c; stroke-width: 1.5; }
+    .tip { fill: #667080; }
+    .tipcheck { fill: #96302c; }
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path class="tip" d="M0 0L8 4L0 8Z"/></marker>
+    <marker id="tipcheck" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path class="tipcheck" d="M0 0L8 4L0 8Z"/></marker>
+  </defs>
+  <rect class="canvas" x="0.5" y="0.5" width="859" height="547" rx="8"/>
+  <rect class="boundary" x="300" y="16" width="284" height="516" rx="6"/>
+  <text class="brand" x="314" y="46">Vanzik</text>
+  <text class="group" x="24" y="46">位于流量路径中</text>
+  <text class="group" x="24" y="240">由智能体调用</text>
+  <rect class="node" x="24" y="66" width="226" height="62" rx="4"/>
+  <text class="title" x="38" y="92">MCP 宿主</text>
+  <text class="sub" x="38" y="112">Claude Desktop、Cursor、Cline</text>
+  <rect class="gate" x="314" y="66" width="222" height="62" rx="4"/>
+  <text class="title mono" x="328" y="92">vanzik-mcp-gateway</text>
+  <text class="sub" x="328" y="112">管控每个 tools/call</text>
+  <path class="flow" d="M258 97H313" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <path class="check" d="M536 97H560"/>
+  <rect class="node" x="24" y="146" width="226" height="62" rx="4"/>
+  <text class="title" x="38" y="172">LLM 客户端</text>
+  <text class="sub" x="38" y="192">OpenAI 或 Anthropic SDK</text>
+  <rect class="gate" x="314" y="146" width="222" height="62" rx="4"/>
+  <text class="title mono" x="328" y="172">vanzik-llm-proxy</text>
+  <text class="sub" x="328" y="192">管控响应中的工具调用</text>
+  <path class="flow" d="M258 177H313" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <path class="check" d="M536 177H560"/>
+  <rect class="node" x="24" y="256" width="226" height="62" rx="4"/>
+  <text class="title" x="38" y="282">编程智能体</text>
+  <text class="sub" x="38" y="302">Claude Code、Cursor、Codex</text>
+  <rect class="gate" x="314" y="256" width="222" height="62" rx="4"/>
+  <text class="title mono" x="328" y="282">vanzik hook</text>
+  <text class="sub" x="328" y="302">在工具调用之前运行</text>
+  <path class="flow" d="M258 287H313" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <path class="check" d="M536 287H560"/>
+  <rect class="node" x="24" y="336" width="226" height="62" rx="4"/>
+  <text class="title" x="38" y="362">你的代码</text>
+  <text class="sub" x="38" y="382">LangChain、CrewAI、自定义</text>
+  <rect class="gate" x="314" y="336" width="222" height="62" rx="4"/>
+  <text class="title" x="328" y="362">Python、TypeScript SDK</text>
+  <text class="sub" x="328" y="382">guard.check()，需主动接入</text>
+  <path class="flow" d="M258 367H313" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <path class="check" d="M536 367H560"/>
+  <rect class="node" x="640" y="66" width="196" height="62" rx="4"/>
+  <text class="title" x="654" y="92">MCP 服务器</text>
+  <text class="sub" x="654" y="112">只收到获准的调用</text>
+  <path class="flow" d="M592 97H632" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <rect class="node" x="640" y="146" width="196" height="62" rx="4"/>
+  <text class="title" x="654" y="172">LLM 提供商</text>
+  <text class="sub" x="654" y="192">OpenAI、Anthropic</text>
+  <path class="flow" d="M592 177H632" marker-start="url(#tip)" marker-end="url(#tip)"/>
+  <text class="sub" x="606" y="322">检查之后，</text>
+  <text class="sub" x="606" y="342">由智能体自行运行工具。</text>
+  <path class="check" d="M560 97V436" marker-end="url(#tipcheck)"/>
+  <text class="sub" x="548" y="424" text-anchor="end">检查，决策</text>
+  <rect class="server" x="314" y="444" width="256" height="72" rx="4"/>
+  <text class="title" x="328" y="475">Vanzik 服务器</text>
+  <text class="sub" x="328" y="495">策略、审批、审计日志</text>
+  <rect class="node" x="24" y="449" width="226" height="62" rx="4"/>
+  <text class="title" x="38" y="475">审批人</text>
+  <text class="sub" x="38" y="495">仪表盘、CLI 或 API</text>
+  <path class="flow" d="M250 480H313" marker-end="url(#tip)"/>
+</svg>

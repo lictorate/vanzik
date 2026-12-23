@@ -1,5 +1,7 @@
 # Vanzik Policy Configuration Reference
 
+**English** | [简体中文](zh-CN/CONFIG.md)
+
 This document is the reference for the **non-rule** keys in a Vanzik policy YAML file — the `proxy:` and `notifications:` server-side tunables — with each key's default, validation rules, and runtime effect. Rule-level fields (`scope`, `allow`, `deny`, `require_approval`, `pattern`, `paths`, `domain`, `action`, `conditions`, `rate_limit`, `limits`, `tool_scope_map`) are covered in [`POLICY_REFERENCE.md`](POLICY_REFERENCE.md) and the examples under `configs/`.
 
 Every key listed here is optional — each unset key falls back to a compile-time default, so a policy file needs none of them. `version` and `name` are still required: a file without them fails to load (`policy missing required 'version' field`). [`TUNING.md`](TUNING.md) covers when to change these; this file covers what they do.

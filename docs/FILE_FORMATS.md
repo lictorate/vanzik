@@ -1,5 +1,7 @@
 # On-Disk File Formats
 
+**English** | [简体中文](zh-CN/FILE_FORMATS.md)
+
 Vanzik persists state to disk in a handful of places. Every file it writes carries a schema version so that a reader of version `N` knows whether it is looking at data it understands, data from an older version it can still handle, or data from a newer version that it must refuse.
 
 This document is the contract for those formats. If you add a new on-disk artifact, add it here in the same commit.

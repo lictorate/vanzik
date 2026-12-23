@@ -1,5 +1,7 @@
 # Support
 
+**English** | [简体中文](docs/zh-CN/SUPPORT.md)
+
 Vanzik offers best-effort community support for the open-source project.
 Commercial support via Vanzik Cloud is planned; Vanzik Cloud is in design,
 with a waitlist.

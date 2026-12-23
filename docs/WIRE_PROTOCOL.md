@@ -1,5 +1,7 @@
 # Vanzik Wire Protocol — v1
 
+**English** | [简体中文](zh-CN/WIRE_PROTOCOL.md)
+
 This document is the operator-facing description of the JSON wire format
 for the Vanzik `/v1/check` endpoint. It is the public contract between
 the Vanzik server (Go) and any client SDK (Python, TypeScript, or third-party).

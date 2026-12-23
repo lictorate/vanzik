@@ -1,5 +1,7 @@
 # LLM API Proxy
 
+**English** | [简体中文](zh-CN/LLM_API_PROXY.md)
+
 The `vanzik-llm-proxy` binary speaks `/v1/chat/completions`
 (OpenAI) and `/v1/messages` (Anthropic) wire formats and forwards
 to the real upstream after gating any tool calls the model emits —
@@ -13,46 +15,35 @@ deployment topologies, fail-mode flag) see
 
 ## 1. Architecture
 
-```
-                ┌─────────────────────────────────────┐
-                │  agent process (LangChain, raw      │
-                │  OpenAI SDK, etc.)                  │
-                │  OPENAI_BASE_URL=http://...:8081    │
-                └──────────────────┬──────────────────┘
-                                   │ HTTP (chat/completions, messages)
-                                   │ Authorization: Bearer <user-token>
-                                   ▼
-                ┌─────────────────────────────────────┐
-                │      vanzik-llm-proxy           │
-                │  (HTTP server, default 127.0.0.1:8081)│
-                │                                      │
-                │  ┌─ /v1/chat/completions  (OpenAI)   │
-                │  ├─ /v1/completions  (legacy; stream │
-                │  │   gated, non-stream passthru)     │
-                │  ├─ /v1/messages          (Anthropic)│
-                │  ├─ /v1/embeddings        (passthru) │
-                │  ├─ /v1/models            (passthru) │
-                │  └─ /healthz                         │
-                │                                      │
-                │  per-request:                        │
-                │  • parse body for tools[]            │
-                │  • upstream HTTP client (passthrough │
-                │    Authorization)                    │
-                │  • streaming parser (OAI deltas /    │
-                │    Anthropic events)                 │
-                │  • tool-call accumulator → policy    │
-                │    check → forward / refuse-rewrite  │
-                └──────────────────┬──────────────────┘
-                                   │ HTTP/HTTPS (passthrough)
-                                   ▼
-                ┌─────────────────────────────────────┐
-                │   api.openai.com  /  api.anthropic.com │
-                │   (or self-hosted OpenAI-compatible)│
-                └─────────────────────────────────────┘
+```mermaid
+flowchart TB
+    accTitle: LLM API proxy architecture
+    accDescr: The proxy forwards requests to the provider unchanged and asks the Vanzik server for a decision on every tool call in the response.
+    agent["Agent process<br/>OpenAI or Anthropic SDK"]
+    proxy["vanzik-llm-proxy<br/>127.0.0.1:8081"]
+    server["Vanzik server<br/>policy, approvals, audit"]
+    provider["LLM provider<br/>OpenAI, Anthropic, compatible"]
+    agent <-->|"base URL points<br/>at the proxy"| proxy
+    proxy <-->|"check per tool call,<br/>decision"| server
+    proxy <-->|"requests as sent,<br/>responses gated"| provider
 
-       ─── policy-check side channel ───
-       proxy → http://127.0.0.1:8080/v1/check  (central guard)
+    classDef neutral fill:#6b74821a,stroke:#6b7482
+    classDef vanzik fill:#b4453f26,stroke:#b4453f,stroke-width:2px
+    class agent,provider neutral
+    class proxy,server vanzik
 ```
+
+The proxy gates tool calls in the **response**; it never runs a tool. The
+agent process runs the calls that come back.
+
+| Endpoint | Tool calls in the response |
+|---|---|
+| `/v1/chat/completions` (OpenAI), `/v1/messages` (Anthropic) | gated, streaming or not |
+| `/v1/completions` (legacy) | gated when streaming, passed through otherwise |
+| `/v1/embeddings`, `/v1/models` | passed through |
+
+`/healthz` answers from the proxy itself. Each check is a
+`POST /v1/t/<tenant>/check` to `--guard-url`.
 
 ---
 
@@ -137,9 +128,9 @@ Two paths:
 
 1. Read full body into memory. Cap: `--max-buffer-bytes` (1 MiB
    default). Larger requests get HTTP 413.
-2. Parse JSON to inspect `tools` (OpenAI) / `tools` (Anthropic) for
-   policy-relevant context. **The request itself is not gated** — only
-   the model's tool-call response is gated.
+2. Parse the JSON (invalid JSON gets HTTP 400) to read `stream` and
+   `model`. **The request itself is not gated** — only the model's
+   tool-call response is gated.
 3. Forward the **original bytes** (not re-encoded JSON — preserves
    field order, whitespace, and any caller-specific quirks the
    upstream might key on).
@@ -257,6 +248,30 @@ author has not seen is, by Vanzik's policy contract, denied.
 
 ## 5. Streaming pause / resume / rewrite — the hard one
 
+```mermaid
+sequenceDiagram
+    accTitle: Gating a tool call inside a stream
+    accDescr: Text passes through at once. A tool call is held until it is complete, checked, then released unchanged or replaced by refusal text.
+    participant agent as Agent
+    participant proxy as LLM proxy
+    participant provider as LLM provider
+    participant server as Vanzik server
+    agent->>proxy: Streaming request
+    proxy->>provider: Forwarded, not gated
+    provider-->>proxy: Text
+    proxy-->>agent: Text, at once
+    provider-->>proxy: Tool-call deltas
+    Note over proxy: Held until complete
+    proxy->>server: Check the tool call
+    server-->>proxy: Decision
+    alt ALLOW
+        proxy-->>agent: Held bytes, unchanged
+        Note over agent: Agent runs the tool
+    else Any other decision
+        proxy-->>agent: Refusal text, no tool call
+    end
+```
+
 When the response is streaming and the model is calling tools, the
 proxy must:
 
@@ -269,9 +284,8 @@ proxy must:
 5. Run `Engine.Check` on the assembled tool call.
 6. **ALLOW** → flush buffered deltas to the client and resume the
    stream.
-7. **DENY** → rewrite the buffered deltas as a synthetic tool-result
-   message containing Vanzik's denial; resume the stream with the
-   rewrite.
+7. **DENY** → discard the buffered deltas, send synthetic assistant text
+   containing Vanzik's denial (§ 5.4) in their place, and end the stream.
 8. **REQUIRE_APPROVAL** → similar to DENY but the synthetic message
    includes the approval URL.
 

@@ -1,5 +1,7 @@
 # Coding agents
 
+**English** | [简体中文](zh-CN/CODING_AGENTS.md)
+
 Vanzik checks the tool calls of four coding agents — shell commands, file reads and edits, web fetches, MCP tools — against your policy before they run: **Claude Code**, **Cursor**, **Gemini CLI** and **Codex CLI**. It does it with each agent's own hooks: the agent runs `vanzik hook <agent>` before each of those calls, and the hook asks your running Vanzik server.
 
 | Agent | Hook | Settings file setup edits | Checked as agent | Audit transport |
