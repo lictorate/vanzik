@@ -84,7 +84,7 @@ crewai = ["crewai>=1.0,<2.0"]
 # (test_real_browseruse.py covers the client).
 browser-use = [
     "browser-use>=0.4,!=0.6.*,!=0.7.*,!=0.8.*,!=0.9.*,!=0.10.*,!=0.11.0,!=0.11.1,!=0.11.2,<0.12",
-    "mcp>=1.30.0,<2.0",
+    "mcp>=1.30.0,<3.0",
     "playwright>=1.40",
 ]
 # MCP SDK: 1.x releases before 1.30.0 and 2.x releases before 2.2.0 carry
